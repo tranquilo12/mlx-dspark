@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "upstream_remote": "origin",
+  "upstream_branch": "main",
+  "base_tag": "v0.21.3",
+  "local_branch": "local/turbo-c",
+  "runtime_prefix": "src/mlx_dspark/",
+  "owned_paths": [
+    "src/mlx_dspark/inkling_turbo.py",
+    "src/mlx_dspark/tree_sampling.py",
+    "native/turbo_moe/",
+    ".local-upgrade-policy.json"
+  ],
+  "protected_hotpath_files": [
+    "src/mlx_dspark/inkling_fused.py",
+    "src/mlx_dspark/inkling_kernels.py",
+    "src/mlx_dspark/inkling_cache.py",
+    "src/mlx_dspark/inkling.py",
+    "src/mlx_dspark/dflash_model.py",
+    "src/mlx_dspark/tree.py",
+    "src/mlx_dspark/skinny_qmm.py",
+    "src/mlx_dspark/multirow_attn.py"
+  ],
+  "shared_hook_files": [
+    "src/mlx_dspark/target.py",
+    "src/mlx_dspark/generate.py",
+    "src/mlx_dspark/server.py",
+    "src/mlx_dspark/load.py",
+    "src/mlx_dspark/cli.py"
+  ],
+  "required_invariants": {
+    "src/mlx_dspark/inkling_turbo.py": [
+      "def install_turbo_precision(",
+      "def install_turbo_target(",
+      "def install_turbo_drafter(",
+      "from . import _inkling_turbo_moe as _tm"
+    ],
+    "src/mlx_dspark/tree_sampling.py": [
+      "def device_sampled_tree(",
+      "def verify_sampled_tree_sparse_gpu("
+    ],
+    "src/mlx_dspark/target.py": [
+      "from . import inkling_turbo as _turbo",
+      "_turbo.install_turbo_precision(",
+      "_turbo.install_turbo_target(",
+      "on_progress=None"
+    ],
+    "src/mlx_dspark/generate.py": [
+      "from .tree_sampling import SAMPLED_TREE_ENABLED, device_sampled_tree, verify_sampled_tree_sparse_gpu",
+      "sampled_tree_on =",
+      "verify_sampled_tree_sparse_gpu("
+    ],
+    "src/mlx_dspark/server.py": [
+      "_turbo.install_turbo_drafter(",
+      "\"turbo\": getattr(getattr(engine, \"target\", None), \"inkling_turbo\", None)",
+      "\"active_requests\":",
+      "def start_initial_load("
+    ],
+    "src/mlx_dspark/load.py": [
+      "on_progress=None"
+    ],
+    "src/mlx_dspark/cli.py": [
+      "--sync-load",
+      "holder.start_initial_load("
+    ]
+  },
+  "health_url": "http://127.0.0.1:18129/health",
+  "metrics_url": "http://127.0.0.1:18129/metrics",
+  "launchd_label": "local.inkling-mlx"
+}
