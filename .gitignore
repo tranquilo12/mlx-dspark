@@ -27,3 +27,8 @@ NOTES.md
 apps/MacApp/.build/
 apps/MacApp/build/
 apps/MacApp/build.noindex/
+
+# Local native turbo C++/Metal extension binary & build artifacts
+src/mlx_dspark/_inkling_turbo_moe*.so
+.build/
+.mlx-version

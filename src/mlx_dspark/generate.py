@@ -778,8 +778,21 @@ def dflash_generate(
     tree_on = (tree is not None and temperature <= 0.0
                and getattr(drafter, "selects_paths", False)
                and target_model.tree_ready())
-    conv_k = target_model._tree_conv_k() if tree_on else 4
-    tree_cap = target_model.tree_max_nodes if tree_on else 0
+    from .tree_sampling import SAMPLED_TREE_ENABLED, device_sampled_tree, verify_sampled_tree_sparse_gpu
+    sampled_tree_on = (
+        temperature > 0.0
+        and SAMPLED_TREE_ENABLED
+        and getattr(drafter, "selects_paths", False)
+        and target_model.tree_ready()
+    )
+    sampled_rng = None
+    if sampled_tree_on:
+        import numpy as _np
+        sampled_rng = _np.random.default_rng(
+            seed if seed is not None else int(time.time_ns() & 0xFFFFFFFF)
+        )
+    conv_k = target_model._tree_conv_k() if (tree_on or sampled_tree_on) else 4
+    tree_cap = target_model.tree_max_nodes if (tree_on or sampled_tree_on) else 0
     tree_rounds = 0
 
     ids = prompt_ids if prompt_ids is not None else encode_prompt(
@@ -983,7 +996,44 @@ def dflash_generate(
         paths = bool(getattr(drafter, "selects_paths", False))   # DFlash 2 / DSpine lattice path
         tree_path = None                                 # set by a tree round (tree.py)
         branched = False
-        if temperature > 0.0:
+        if temperature > 0.0 and sampled_tree_on and paths and cap >= 2:
+            # Lossless ONE-SYNC ON-GPU Sequoia sampled tree (tree_sampling.py):
+            # builds an adaptive without-replacement tree on GPU, overlaps verify graph build
+            # with drafter via async_eval, and tracks sparse 512B [W, K] residuals.
+            import numpy as _np
+            cand_a, sc_a, _ = drafter.select_lattice(
+                block, pending_ctx, dcache, cap=cap, anchor_id=pending
+            )
+            n_nodes = min(cap, tree_cap)
+            dtree, child_q, child_cidx, parent_cand = device_sampled_tree(
+                cand_a, sc_a, n_nodes, pending, temperature, conv_k=conv_k
+            )
+            mx.async_eval(dtree.tokens, dtree.parent, child_q, child_cidx, parent_cand)
+            v_logits, v_fused = target_model.verify_tree(dtree, cache, tap)
+            p_gpu = truncate_probs(
+                mx.softmax(v_logits[0].astype(mx.float32) / float(temperature), axis=-1),
+                top_p, top_k,
+            )
+            p_at_cand = mx.take_along_axis(p_gpu, parent_cand, axis=-1)
+            mx.eval(p_at_cand, dtree.tokens, dtree.parent, child_q, child_cidx, parent_cand)
+            tokens_list = dtree.tokens.tolist()
+            parent_list = dtree.parent.tolist()
+            tree_path, bonus = verify_sampled_tree_sparse_gpu(
+                p_gpu,
+                _np.asarray(p_at_cand),
+                tokens_list,
+                parent_list,
+                _np.asarray(child_q),
+                _np.asarray(child_cidx),
+                _np.asarray(parent_cand),
+                sampled_rng,
+            )
+            n = len(tree_path) - 1
+            drafted = tokens_list[1:]
+            committed = [tokens_list[r] for r in tree_path[1:]] + [bonus]
+            branched = not all(parent_list[r] == r - 1 for r in range(1, len(parent_list)))
+            tree_rounds += int(branched)
+        elif temperature > 0.0:
             # two-phase: the accept test needs the q distributions on hand
             if paths:
                 # DFlash 2: sampled selector walk. q lives on the K candidates per slot,

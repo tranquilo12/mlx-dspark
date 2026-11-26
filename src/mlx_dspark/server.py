@@ -776,6 +776,11 @@ class Engine:
                 draft, _ = load_dflash(drafter_repo, quantize=drafter_bits > 0,
                                        bits=max(drafter_bits, 2))
                 draft.bind(tgt.model)
+                if getattr(tgt, "_inkling", False):
+                    from . import inkling_turbo as _turbo
+                    if _turbo.turbo_enabled() and _turbo.install_turbo_drafter(draft):
+                        if getattr(tgt, "inkling_turbo", None) is not None:
+                            tgt.inkling_turbo["drafter_turbo"] = True
             # small-M MMA verify kernel (see small_m_qmm.py): on for shapes the cached
             # probe proves faster on this machine, `small_m=False` forces it off (the
             # serve-side A/B issue #14 asked for). MUST precede calibrate()/static_cap —
@@ -2797,6 +2802,7 @@ def make_handler(engine: Engine, api_key: str | None):
                     # shows its switch only where /admin/load's "target_bits" does something
                     "target_bits_supported": bool(getattr(getattr(engine, "target", None),
                                                           "_inkling", False)),
+                    "turbo": getattr(getattr(engine, "target", None), "inkling_turbo", None),
                     # {code, level, message, action} rows a client shows as a banner: live
                     # macOS memory pressure + the engine's load-time notes (the context-
                     # window RAM estimate used to reach only stderr). Empty when all is well.

@@ -137,9 +137,15 @@ class Target:
             # weights (inkling_kernels.install_dense_bits has the measurements).
             fast_head = (os.environ.get("MLX_DSPARK_INKLING_FAST_HEAD", "1").lower()
                          not in ("0", "false"))
+            self.inkling_turbo: dict | None = None
+            from . import inkling_turbo as _turbo
             if target_bits:
                 install_dense_bits(model.language_model, int(target_bits), fast_head=fast_head)
                 self.target_bits = int(target_bits)
+            elif _turbo.turbo_enabled():
+                tprec = _turbo.install_turbo_precision(model.language_model, fast_head=fast_head)
+                if tprec == "qvgo8":
+                    self.target_bits = 8
 
             # constant per-expert scale factors computed once instead of per call (exact;
             # ~400 fewer graph primitives per decode step)
@@ -227,6 +233,11 @@ class Target:
                         if not self.inkling_fused.get(name):
                             missing.append(name)
                     self.calibration_tag = "|ikf5" + ("-" + "-".join(missing) if missing else "")
+                if _turbo.turbo_enabled() and self.inkling_fused.get("model"):
+                    self.inkling_turbo = _turbo.install_turbo_target(model.language_model)
+                    if self.inkling_turbo.get("enabled"):
+                        self.calibration_tag += f"|turbo_{self.inkling_turbo['precision']}"
+                        print(f"[inkling-turbo] active: {self.inkling_turbo}", file=sys.stderr, flush=True)
             if self.target_bits:
                 self.calibration_tag += f"|tb{self.target_bits}"
         elif target_bits:
