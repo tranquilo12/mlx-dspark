@@ -32,3 +32,4 @@ apps/MacApp/build.noindex/
 src/mlx_dspark/_inkling_turbo_moe*.so
 .build/
 .mlx-version
+apps/MLXMonitor/.build/

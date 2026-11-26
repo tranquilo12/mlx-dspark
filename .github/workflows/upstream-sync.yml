@@ -1,0 +1,72 @@
+name: Selective Upstream Sync
+
+on:
+  schedule:
+    # Run daily at 03:30 UTC (07:30 GST)
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Sync mode: apply (push safe commits to main) or check (dry-run report only)"
+        required: true
+        default: "apply"
+        type: choice
+        options:
+          - apply
+          - check
+      allow_commit:
+        description: "Optional upstream commit SHA to explicitly opt in to after manual review"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: selective-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Run selective upstream sync
+        id: sync
+        env:
+          INPUT_MODE: ${{ github.event.inputs.mode || 'apply' }}
+          INPUT_ALLOW: ${{ github.event.inputs.allow_commit || '' }}
+        run: |
+          ARGS=(--ci --json-out /tmp/sync_result.json)
+          if [ "$INPUT_MODE" = "apply" ]; then
+            ARGS+=(--apply)
+          else
+            ARGS+=(--check)
+          fi
+          if [ -n "$INPUT_ALLOW" ]; then
+            ARGS+=(--allow-commit "$INPUT_ALLOW")
+          fi
+          python3 scripts/selective_upstream_sync.py "${ARGS[@]}"
+          CHANGED=$(python3 -c "import json; d=json.load(open('/tmp/sync_result.json')); print('true' if d.get('changed') else 'false')")
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+
+      - name: Push verified safe commits to main
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          git push origin HEAD:main

@@ -1,15 +1,23 @@
 {
-  "schema_version": 1,
-  "upstream_remote": "origin",
+  "schema_version": 2,
+  "upstream_remote": "upstream",
+  "upstream_url": "https://github.com/ARahim3/mlx-dspark.git",
   "upstream_branch": "main",
   "base_tag": "v0.21.3",
-  "local_branch": "local/turbo-c",
+  "local_branch": "main",
   "runtime_prefix": "src/mlx_dspark/",
   "owned_paths": [
     "src/mlx_dspark/inkling_turbo.py",
     "src/mlx_dspark/tree_sampling.py",
     "native/turbo_moe/",
-    ".local-upgrade-policy.json"
+    "apps/MLXMonitor/",
+    "scripts/install.sh",
+    "scripts/uninstall.sh",
+    "scripts/selective_upstream_sync.py",
+    "tests/test_selective_sync.py",
+    ".github/workflows/",
+    ".local-upgrade-policy.json",
+    "README.md"
   ],
   "protected_hotpath_files": [
     "src/mlx_dspark/inkling_fused.py",
@@ -62,6 +70,9 @@
     "src/mlx_dspark/cli.py": [
       "--sync-load",
       "holder.start_initial_load("
+    ],
+    "apps/MLXMonitor/Package.swift": [
+      "name: \"MLXMonitor\""
     ]
   },
   "health_url": "http://127.0.0.1:18129/health",
