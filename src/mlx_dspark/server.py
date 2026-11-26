@@ -485,6 +485,8 @@ class Engine:
         # generation is in flight so it knows to defer to a round boundary.
         self.memory_guard = None
         self._busy = False
+        self._inflight = 0
+        self._inflight_lock = threading.Lock()
         if wired_limit:                                    # opt-in: see apply_wired_limit
             apply_wired_limit()
         # chat-template kwargs applied to every request unless the request overrides them
@@ -724,8 +726,15 @@ class Engine:
         drafter_window: int | None = None,       # DSpark drafter ctx window: None=pair default, 0=full
         warmup: bool = True,                     # run a throwaway generation on load to warm kernels
         on_warmup=None,                          # zero-arg callback fired right before the warmup pass
+        on_progress=None,                        # (stage, percent, detail) callback during load
         memory_guard: bool = True,               # shed prefix cache + allocator cache under OS pressure
     ) -> Engine:
+        def _prog(stage: str, pct: float, detail: str) -> None:
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress(stage, pct, detail)
+
+        _prog("resolving", 0.03, f"Resolving {model or 'default model'}")
         if mode != "auto" and mode not in MODES:
             raise ValueError(f"mode must be one of {MODES} or 'auto', got {mode!r}")
         # "auto" picks the best available speculation for this target (dspark -> dflash ->
@@ -752,6 +761,7 @@ class Engine:
         gap = runtime_gap(target_repo)
         if gap:                              # a load that cannot succeed downloads nothing
             raise ValueError(f"{target_repo}: {gap}")
+        _prog("downloading", 0.07, "Checking local model cache")
         ensure_local(target_repo)
         ensure_local(drafter_repo)
 
@@ -762,9 +772,11 @@ class Engine:
 
         def _load_models():
             tgt, tok = load_target(target_repo, require_tap=mode in ("dspark", "dflash"),
-                                   kv_bits=kv_bits, target_bits=target_bits)
+                                   kv_bits=kv_bits, target_bits=target_bits,
+                                   on_progress=on_progress)
             draft = None
             if mode == "dspark":
+                _prog("drafter", 0.74, "Loading DSpark drafter")
                 draft, _ = load_drafter(drafter_repo, quantize=drafter_bits > 0,
                                         bits=max(drafter_bits, 2))
                 # context window for the draft block's cross-attention (see
@@ -773,6 +785,7 @@ class Engine:
 
                 draft.ctx_window = resolve_drafter_window(drafter_window, target_repo)
             elif mode == "dflash":
+                _prog("drafter", 0.74, "Loading DFlash drafter")
                 draft, _ = load_dflash(drafter_repo, quantize=drafter_bits > 0,
                                        bits=max(drafter_bits, 2))
                 draft.bind(tgt.model)
@@ -785,6 +798,7 @@ class Engine:
             # probe proves faster on this machine, `small_m=False` forces it off (the
             # serve-side A/B issue #14 asked for). MUST precede calibrate()/static_cap —
             # cap curves are measured under the same kernel dispatch generation uses.
+            _prog("calibrating", 0.81, "Applying kernel probes")
             from .calibrate import apply_sdpa_split, apply_small_m
 
             smm_ids = apply_small_m(tgt, draft, target_repo=target_repo,
@@ -851,6 +865,7 @@ class Engine:
         # Lookup drafts are free so a modest 6 balances hit gains vs miss-free rounds.
         if max_draft_tokens is None and cap_controller is None:
             if mode in ("dspark", "dflash") and draft is not None:
+                _prog("calibrating", 0.85, "Resolving spec caps & tree")
                 from .calibrate import static_cap
 
                 fb = (max(1, int(getattr(draft.config, "block_size", 8)) - 1)
@@ -964,10 +979,12 @@ class Engine:
             # prefill — see NOTES "Decode-only tok/s"). on_warmup lets the holder flip its
             # /health phase to "warming_up" so a client can say so; a phase-signal failure
             # must never block the load.
+            _prog("warming_up", 0.91, "Warming Metal kernels")
             if on_warmup is not None:
                 with contextlib.suppress(Exception):  # a phase signal must never fail a load
                     on_warmup()
             eng.warmup()
+        _prog("finalizing", 0.97, "Clearing load scratch")
         # Hand the load's scratch back. Loading, the self-tests, the calibration forwards and
         # the warmup leave the allocator's buffer cache full of buffers no request will reuse
         # (6.2 GB on Inkling-2-Mini), and nothing cleared it until a request split its prefill
@@ -1012,6 +1029,15 @@ class Engine:
         _gen.CPU_SPLIT = None
         return {"cpu_split": "suspended"}
 
+    @property
+    def active_requests(self) -> int:
+        return 1 if self._busy else 0
+
+    @property
+    def queued_requests(self) -> int:
+        with self._inflight_lock:
+            return max(0, self._inflight - (1 if self._busy else 0))
+
     # --- generation ---
     def generate(
         self,
@@ -1029,9 +1055,15 @@ class Engine:
         on_text=None,
     ) -> GenResult:
         # hop onto the single generation thread (keeps all MLX/cache work same-thread)
-        return self._executor.submit(
-            self._generate_impl, prompt_ids, max_tokens, temperature, top_p, top_k,
-            stop, seed, on_text, presence_penalty, frequency_penalty, logprobs).result()
+        with self._inflight_lock:
+            self._inflight += 1
+        try:
+            return self._executor.submit(
+                self._generate_impl, prompt_ids, max_tokens, temperature, top_p, top_k,
+                stop, seed, on_text, presence_penalty, frequency_penalty, logprobs).result()
+        finally:
+            with self._inflight_lock:
+                self._inflight = max(0, self._inflight - 1)
 
     def _with_slow_round_log(self, inner, n_prompt: int):
         """Wrap a per-round callback with a stall detector: any gap over
@@ -1892,6 +1924,9 @@ class BatchEngine:
         self.max_batch = max(2, int(max_batch))
         self.window_s = window_s
         self._q: _queue.Queue = _queue.Queue()
+        self._inflight = 0
+        self._active_batch = 0
+        self._inflight_lock = threading.Lock()
         self.batch_stats = {"batched_requests": 0, "batches": 0, "max_batch_seen": 0,
                             "serial_requests": 0}
         # Inkling 2 batches plain decoding on its own forward (inkling_batch.Session): any
@@ -1921,6 +1956,15 @@ class BatchEngine:
     def __getattr__(self, name):                    # delegate model_id/mode/spec_info/created/…
         return getattr(self.engine, name)
 
+    @property
+    def active_requests(self) -> int:
+        return self._active_batch
+
+    @property
+    def queued_requests(self) -> int:
+        with self._inflight_lock:
+            return max(0, self._inflight - self._active_batch)
+
     # --- public API (mirrors Engine.generate) ---
     def generate(self, prompt_ids, *, max_tokens, temperature, top_p=1.0, top_k=0,
                  presence_penalty=0.0, frequency_penalty=0.0, logprobs=None, stop=None,
@@ -1930,11 +1974,17 @@ class BatchEngine:
                     "top_p": top_p, "top_k": top_k, "presence_penalty": presence_penalty,
                     "frequency_penalty": frequency_penalty, "logprobs": logprobs,
                     "stop": stop or [], "seed": seed}, on_text)
-        self._q.put(job)
-        job.done.wait()
-        if job.error is not None:
-            raise job.error
-        return job.result
+        with self._inflight_lock:
+            self._inflight += 1
+        try:
+            self._q.put(job)
+            job.done.wait()
+            if job.error is not None:
+                raise job.error
+            return job.result
+        finally:
+            with self._inflight_lock:
+                self._inflight = max(0, self._inflight - 1)
 
     def metrics(self) -> dict:
         m = self.engine.metrics()
@@ -1971,8 +2021,10 @@ class BatchEngine:
                         break
                     batch.append(nxt)
                 try:
+                    self._active_batch = len(batch)
                     self._run(batch)
                 finally:
+                    self._active_batch = 0
                     for call in calls:
                         call.run()
             except Exception:  # noqa: BLE001 — a scheduler that dies wedges the server
@@ -2366,6 +2418,16 @@ class EngineHolder:
         self._loading = False
         self._load_phase: str | None = None       # "loading" | "warming_up" while _loading
         self._load_error: str | None = None
+        self._load_target_model: str | None = None
+        self._load_mode: str | None = None
+        self._load_progress: dict | None = None
+        self._load_started: float | None = None
+
+    def _on_progress(self, stage: str, percent: float, detail: str) -> None:
+        pct = round(max(0.0, min(1.0, float(percent))), 3)
+        self._load_progress = {"stage": str(stage), "percent": pct, "detail": str(detail)}
+        if stage == "warming_up":
+            self._load_phase = "warming_up"
 
     def __getattr__(self, name):
         # Only reached for names not found on the holder itself. During a swap `_engine` is
@@ -2385,19 +2447,67 @@ class EngineHolder:
         return self._engine
 
     def status(self) -> dict:
+        model_name = (self._engine.model_id if self._engine is not None
+                      else self._load_target_model)
         out = {"ready": self.ready, "loading": self._loading,
-               "model": self._engine.model_id if self._engine is not None else None,
+               "model": model_name,
                "error": self._load_error}
         if self._loading:
             # Which stage: "loading" (fetching/loading weights) or "warming_up" (the
             # post-load warmup generation) — a client shows "Warming up…" for the latter.
             out["phase"] = self._load_phase or "loading"
+            out["mode"] = self._load_mode
+            if self._load_progress is not None:
+                prog = dict(self._load_progress)
+                if self._load_started is not None:
+                    prog["elapsed_s"] = round(time.monotonic() - self._load_started, 1)
+                out["progress"] = prog
             # Live download progress while a first-time load fetches weights — lets a
             # client draw a real progress bar and offer Cancel (POST /admin/load/cancel).
             from .download import progress
 
             out["download"] = progress()
         return out
+
+    def start_initial_load(self, on_ready=None) -> threading.Thread:
+        """Load the configured startup model on a background thread so HTTP /health can
+        stream real-time boot progress immediately after process launch."""
+        kwargs = dict(self._load_kwargs)
+        raw_model = kwargs.get("model") or kwargs.get("target") or kwargs.get("family") or "model"
+        self._loading = True
+        self._load_phase = "loading"
+        self._load_error = None
+        self._load_target_model = str(raw_model).rstrip("/").split("/")[-1]
+        self._load_mode = kwargs.get("mode")
+        self._load_started = time.monotonic()
+        self._on_progress("init", 0.02, "Initializing MLX engine")
+
+        def _bg() -> None:
+            with self._swap_lock:
+                try:
+                    kwargs["on_warmup"] = lambda: setattr(self, "_load_phase", "warming_up")
+                    kwargs["on_progress"] = self._on_progress
+                    eng = Engine.load(**kwargs)
+                    eng = maybe_batch_engine(eng, self._max_batch)
+                    self._engine = eng
+                    self._load_target_model = eng.model_id
+                    self._load_mode = eng.mode
+                except Exception as e:  # noqa: BLE001 — keep /health alive to report boot error
+                    self._load_error = str(e)
+                    traceback.print_exc()
+                    return
+                finally:
+                    self._loading = False
+                    self._load_phase = None
+                    self._load_progress = None
+                    self._load_started = None
+                if on_ready is not None:
+                    with contextlib.suppress(Exception):
+                        on_ready(self)
+
+        t = threading.Thread(target=_bg, name="mlx-boot-load", daemon=True)
+        t.start()
+        return t
 
     def unload(self) -> dict:
         """Release the loaded model without loading another — frees its memory.
@@ -2409,6 +2519,8 @@ class EngineHolder:
             old = self._engine
             self._engine = None
             self._load_error = None
+            self._load_target_model = None
+            self._load_mode = None
             if old is not None:
                 old.close()
                 inner = getattr(old, "engine", None)
@@ -2450,6 +2562,10 @@ class EngineHolder:
             self._loading = True
             self._load_phase = "loading"
             self._load_error = None
+            self._load_target_model = str(model).rstrip("/").split("/")[-1]
+            self._load_mode = mode or self._load_kwargs.get("mode")
+            self._load_started = time.monotonic()
+            self._on_progress("init", 0.02, "Preparing model swap")
             old = self._engine
             self._engine = None                   # `ready` is False from here until success
             try:
@@ -2512,15 +2628,20 @@ class EngineHolder:
                 # warmup generation starts, so a polling client can say "Warming up…" instead
                 # of showing a load bar that looks stuck.
                 kwargs["on_warmup"] = lambda: setattr(self, "_load_phase", "warming_up")
+                kwargs["on_progress"] = self._on_progress
                 engine = Engine.load(**kwargs)
                 engine = maybe_batch_engine(engine, self._max_batch)
                 self._engine = engine
+                self._load_target_model = engine.model_id
+                self._load_mode = engine.mode
             except Exception as e:
                 self._load_error = str(e)
                 raise
             finally:
                 self._loading = False
                 self._load_phase = None
+                self._load_progress = None
+                self._load_started = None
             # After the finally, so the returned status reflects the settled state (ready=True),
             # not the mid-load snapshot.
             return self.status()
@@ -2720,12 +2841,15 @@ def make_handler(engine: Engine, api_key: str | None):
                     status = engine.status()
                     return self._send_json(200, {
                         "status": "loading" if status["loading"] else "no_model",
-                        "model": status["model"], "loading": status["loading"],
+                        "model": status["model"], "mode": status.get("mode"),
+                        "loading": status["loading"],
+                        "pid": os.getpid(),
                         # which stage of the load this is: "loading" (weights) or
                         # "warming_up" (the throwaway warmup generation after the weights
                         # are resident) — so a client can show "Warming up…" instead of a
                         # loading bar that looks stuck. Null when not loading.
                         "phase": status.get("phase"),
+                        "progress": status.get("progress"),
                         # non-null while a first-time load is fetching weights:
                         # {repo, bytes_done, bytes_total} — cancel with /admin/load/cancel
                         "download": status.get("download"),
@@ -2825,6 +2949,10 @@ def make_handler(engine: Engine, api_key: str | None):
                         "enable_thinking") is False else "on"),
                     "reasoning_effort": getattr(engine, "template_defaults", {}).get(
                         "reasoning_effort"),
+                    "pid": os.getpid(),
+                    "max_batch": int(getattr(engine, "max_batch", 1) or 1),
+                    "active_requests": int(getattr(engine, "active_requests", 0) or 0),
+                    "queued_requests": int(getattr(engine, "queued_requests", 0) or 0),
                 })
             if route == "/admin/status":
                 if isinstance(engine, EngineHolder):
@@ -2883,6 +3011,10 @@ def make_handler(engine: Engine, api_key: str | None):
                 payload["verdict"] = getattr(engine, "last_verdict", None)
                 guard = getattr(engine, "memory_guard", None)
                 payload["memory_guard"] = guard.info() if guard is not None else {"enabled": False}
+                payload["pid"] = os.getpid()
+                payload["max_batch"] = int(getattr(engine, "max_batch", 1) or 1)
+                payload["active_requests"] = int(getattr(engine, "active_requests", 0) or 0)
+                payload["queued_requests"] = int(getattr(engine, "queued_requests", 0) or 0)
                 return self._send_json(200, payload)
             if route == "/calibration":
                 return self._send_json(200, engine.calibration())
@@ -3936,6 +4068,10 @@ def run_server(engine, *, host: str = "127.0.0.1", port: int = 8080,
         if engine.sampling_defaults:
             print(f"  sampling defaults (model generation_config; requests override): "
                   f"{engine.sampling_defaults}")
+    elif isinstance(engine, EngineHolder) and engine.status().get("loading"):
+        st = engine.status()
+        print(f"  mlx-dspark server  ·  loading {st.get('model') or 'model'} in background…")
+        print(f"  status : curl {base}/health")
     else:
         print("  mlx-dspark server  ·  no model loaded")
         print(f"  load one:  curl {base}/admin/load -d '{{\"model\":\"<repo>\"}}'")

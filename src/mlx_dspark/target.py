@@ -90,7 +90,14 @@ class Target:
     prefill_chunk: int | None = None   # None = generate.PREFILL_CHUNK (see _target_chunk)
 
     def __init__(self, model, tokenizer, *, kv_bits: int | None = None,
-                 kv_group_size: int = 64, target_bits: int | None = None):
+                 kv_group_size: int = 64, target_bits: int | None = None,
+                 on_progress=None):
+        def _prog(stage: str, pct: float, detail: str) -> None:
+            if on_progress is not None:
+                try:
+                    on_progress(stage, pct, detail)
+                except Exception:
+                    pass
         self.model = model
         self.tokenizer = tokenizer
         # mlx-vlm targets (gemma4) vs mlx-lm; mlx-lm also ships text-only modules for some
@@ -140,9 +147,11 @@ class Target:
             self.inkling_turbo: dict | None = None
             from . import inkling_turbo as _turbo
             if target_bits:
+                _prog("quantizing", 0.54, f"Quantizing dense weights ({int(target_bits)}-bit)")
                 install_dense_bits(model.language_model, int(target_bits), fast_head=fast_head)
                 self.target_bits = int(target_bits)
             elif _turbo.turbo_enabled():
+                _prog("quantizing", 0.54, f"Quantizing precision ({_turbo.turbo_precision_mode()})")
                 tprec = _turbo.install_turbo_precision(model.language_model, fast_head=fast_head)
                 if tprec == "qvgo8":
                     self.target_bits = 8
@@ -174,6 +183,7 @@ class Target:
                     and mx.metal.is_available() and mx.default_device() == mx.gpu):
                 from . import inkling_fused
 
+                _prog("selftest", 0.61, "Verifying fused Metal kernels")
                 inkling_fused.install(model.language_model, enabled=False)
                 self.inkling_fused = inkling_fused.selftest(model.language_model)
                 off = sorted(k for k, ok in self.inkling_fused.items() if not ok)
@@ -234,6 +244,7 @@ class Target:
                             missing.append(name)
                     self.calibration_tag = "|ikf5" + ("-" + "-".join(missing) if missing else "")
                 if _turbo.turbo_enabled() and self.inkling_fused.get("model"):
+                    _prog("turbo", 0.69, "Installing Turbo MoE kernels")
                     self.inkling_turbo = _turbo.install_turbo_target(model.language_model)
                     if self.inkling_turbo.get("enabled"):
                         self.calibration_tag += f"|turbo_{self.inkling_turbo['precision']}"

@@ -1176,7 +1176,7 @@ def refuse_remote_code(path: str, repo_or_path: str) -> None:
 
 def load_target(repo_or_path: str = DEFAULT_TARGET, *, require_tap: bool = False,
                 kv_bits: int | None = None, kv_group_size: int = 64,
-                target_bits: int | None = None):
+                target_bits: int | None = None, on_progress=None):
     """Return (Target, tokenizer). Routes text models to mlx-lm and multimodal/unified
     models (Gemma-4) to mlx-vlm (see :func:`_route_target`), then wraps in a family-aware
     Target (hidden-state tap). ``require_tap=True`` (any drafter mode) additionally probes
@@ -1241,38 +1241,79 @@ def load_target(repo_or_path: str = DEFAULT_TARGET, *, require_tap: bool = False
 
         if not mlx_vlm_supports_inkling2(cfg["model_type"]):
             raise ValueError(f"{repo_or_path}: {MLX_VLM_HINT}")
-    if _route_target(cfg) == "mlx_lm":
-        from mlx_lm import load as lm_load
+    def _prog(stage: str, pct: float, detail: str) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(stage, pct, detail)
+            except Exception:
+                pass
 
-        # tokenizer_config overrides mlx-lm's default {"trust_remote_code": True}: even a
-        # checkpoint that slipped past the marker check gets no custom tokenizer code
-        model, tokenizer = lm_load(
-            path, tokenizer_config={"trust_remote_code": TRUST_REMOTE_CODE})
-    else:
-        from mlx_vlm import load as vlm_load
+    _prog("weights", 0.10, "Loading target weights")
+    _orig_mx_load = None
+    _mx_mod = None
+    if on_progress is not None:
+        import glob as _glob
+        import mlx.core as _mx
 
-        if str(cfg.get("model_type", "")).startswith("gemma4"):
-            _shim_gemma4_unified_processor()
-        try:
-            model, processor = vlm_load(path)
-        except Exception as e:
-            # mlx-vlm's AutoProcessor fallback masks its own processor failures behind
-            # unrelated errors (issue #4) — name the known one instead of relaying it raw.
-            hint = ""
-            if "video processor" in str(e).lower() or "video_processor" in str(e):
-                hint = (" This looks like the mlx-vlm 0.6.4 × transformers>=5.12 "
-                        "Gemma4UnifiedProcessor incompatibility (Blaizzy/mlx-vlm#1578): "
-                        "upgrade mlx-vlm past 0.6.4, or pin mlx-vlm==0.6.3.")
-            raise ValueError(
-                f"{repo_or_path}: target model_type {cfg.get('model_type')!r} is supported by "
-                f"neither this mlx-lm ({e.__class__.__name__} from mlx-vlm fallback: {e}) — "
-                f"try upgrading mlx-lm/mlx-vlm, or open an issue: "
-                f"https://github.com/ARahim3/mlx-dspark/issues{hint}"
-            ) from e
-        tokenizer = getattr(processor, "tokenizer", processor)
+        _shards = sorted(_glob.glob(os.path.join(path, "*.safetensors")))
+        _total_shards = len(_shards)
+        if _total_shards > 0:
+            _mx_mod = _mx
+            _orig_mx_load = _mx.load
+            _seen = [0]
+
+            def _tracked_load(file, *a, **kw):
+                is_shard = isinstance(file, (str, os.PathLike)) and str(file).endswith(".safetensors")
+                if is_shard:
+                    _seen[0] += 1
+                    idx = min(_seen[0], _total_shards)
+                    _prog("weights", 0.10 + 0.42 * ((idx - 0.5) / _total_shards),
+                          f"Loading shard {idx}/{_total_shards}")
+                out = _orig_mx_load(file, *a, **kw)
+                if is_shard:
+                    idx = min(_seen[0], _total_shards)
+                    _prog("weights", 0.10 + 0.42 * (idx / _total_shards),
+                          f"Loaded shard {idx}/{_total_shards}")
+                return out
+
+            _mx.load = _tracked_load
+    try:
+        if _route_target(cfg) == "mlx_lm":
+            from mlx_lm import load as lm_load
+
+            # tokenizer_config overrides mlx-lm's default {"trust_remote_code": True}: even a
+            # checkpoint that slipped past the marker check gets no custom tokenizer code
+            model, tokenizer = lm_load(
+                path, tokenizer_config={"trust_remote_code": TRUST_REMOTE_CODE})
+        else:
+            from mlx_vlm import load as vlm_load
+
+            if str(cfg.get("model_type", "")).startswith("gemma4"):
+                _shim_gemma4_unified_processor()
+            try:
+                model, processor = vlm_load(path)
+            except Exception as e:
+                # mlx-vlm's AutoProcessor fallback masks its own processor failures behind
+                # unrelated errors (issue #4) — name the known one instead of relaying it raw.
+                hint = ""
+                if "video processor" in str(e).lower() or "video_processor" in str(e):
+                    hint = (" This looks like the mlx-vlm 0.6.4 × transformers>=5.12 "
+                            "Gemma4UnifiedProcessor incompatibility (Blaizzy/mlx-vlm#1578): "
+                            "upgrade mlx-vlm past 0.6.4, or pin mlx-vlm==0.6.3.")
+                raise ValueError(
+                    f"{repo_or_path}: target model_type {cfg.get('model_type')!r} is supported by "
+                    f"neither this mlx-lm ({e.__class__.__name__} from mlx-vlm fallback: {e}) — "
+                    f"try upgrading mlx-lm/mlx-vlm, or open an issue: "
+                    f"https://github.com/ARahim3/mlx-dspark/issues{hint}"
+                ) from e
+            tokenizer = getattr(processor, "tokenizer", processor)
+    finally:
+        if _mx_mod is not None and _orig_mx_load is not None:
+            _mx_mod.load = _orig_mx_load
     target = Target(model, tokenizer, kv_bits=kv_bits, kv_group_size=kv_group_size,
-                    target_bits=target_bits)
+                    target_bits=target_bits, on_progress=on_progress)
     if require_tap:
+        _prog("tap", 0.72, "Verifying hidden-state tap")
         target.verify_tap()
     return target, tokenizer
 

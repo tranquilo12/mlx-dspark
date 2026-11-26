@@ -535,6 +535,9 @@ def cmd_serve(argv: list[str]) -> None:
     ap.add_argument("--prefix-cache-max-ram-mb", type=int, default=0,
                     help="spill the prefix cache to --prefix-cache-dir once it exceeds this many MB "
                          "of RAM (0 = never spill; requires --prefix-cache-dir)")
+    ap.add_argument("--sync-load", action="store_true",
+                    help="block until model weights finish loading before opening the HTTP port "
+                         "(default: open port immediately and stream load progress via /health)")
     args = ap.parse_args(argv)
     # Started by the Mac app: end with it, even when it crashes (issue #44). Before anything
     # loads, so an app that dies mid-download doesn't leave the download running either.
@@ -597,13 +600,24 @@ def cmd_serve(argv: list[str]) -> None:
         # Fast start with nothing resident: the first /admin/load brings a model up on the
         # same port (the Mac app's instant-launch path).
         holder = EngineHolder(None, load_kwargs, max_batch=args.max_batch)
-    else:
+    elif args.sync_load or os.environ.get("MLX_DSPARK_SYNC_LOAD", "").lower() in ("1", "true"):
         try:
             engine = Engine.load(**load_kwargs)
         except ValueError as e:
             ap.error(str(e))
         holder = EngineHolder(maybe_batch_engine(engine, args.max_batch),
                               load_kwargs, max_batch=args.max_batch)
+    else:
+        # Bind HTTP immediately and load on a background thread so /health reports real-time
+        # stage + percent progress across restarts and parallel launches.
+        holder = EngineHolder(None, load_kwargs, max_batch=args.max_batch)
+        holder.start_initial_load(
+            on_ready=lambda h: print(
+                f"[serve] ready · mode={h.mode} · model={h.model_id} · "
+                f"http://{args.host}:{args.port}",
+                flush=True,
+            )
+        )
     run_server(holder, host=args.host, port=args.port, api_key=args.api_key)
 
 
