@@ -206,6 +206,93 @@ class TestWorkerRestart(unittest.TestCase):
                 self.assertFalse(SYNC.restart_and_verify_server(self.policy)[0])
 
 
+class TestManualRollback(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        self.policy = {"local_branch": "main"}
+        self.restart = self.enterContext(patch.object(SYNC, "restart_and_verify_server", return_value=(True, "ok")))
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "Test")
+        self.git("config", "user.email", "test@example.com")
+        self.tracked = self.repo / "tracked"
+        self.restored = self.repo / "restored"
+        self.tracked.write_text("old")
+        self.restored.write_text("original")
+        self.git("add", ".")
+        self.git("commit", "-m", "old")
+        self.git("tag", "backup/pre-upgrade-test")
+        self.restored.unlink()
+        self.tracked.write_text("current")
+        self.git("commit", "-am", "new")
+        self.head = self.git("rev-parse", "HEAD")
+
+    def git(self, *args):
+        return SYNC.git(self.repo, *args).stdout.strip()
+
+    def assert_refused(self):
+        branch = self.git("branch", "--show-current")
+        status = self.git("status", "--porcelain", "--untracked-files=all")
+        with patch.object(sys, "stderr"):
+            result = SYNC.cmd_rollback(self.repo, self.policy, None, None)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.git("branch", "--show-current"), branch)
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), status)
+        self.assertNotEqual(result, 0)
+        self.restart.assert_not_called()
+
+    def test_rollback_preserves_unstaged_edits_on_main(self):
+        self.tracked.write_text("local")
+        self.assert_refused()
+        self.assertEqual(self.tracked.read_text(), "local")
+
+    def test_rollback_preserves_staged_edits_before_checkout(self):
+        self.git("switch", "-c", "work")
+        self.tracked.write_text("staged")
+        self.git("add", "tracked")
+        self.assert_refused()
+        self.assertEqual(self.git("show", ":tracked"), "staged")
+
+    def test_rollback_preserves_untracked_files_even_if_status_hides_them(self):
+        self.git("config", "status.showUntrackedFiles", "no")
+        self.restored.write_text("untracked")
+        self.assert_refused()
+        self.assertEqual(self.restored.read_text(), "untracked")
+
+    def test_rollback_protects_ignored_paths_in_the_backup(self):
+        (self.repo / ".git/info/exclude").write_text("restored\n")
+        self.restored.write_text("private")
+        self.assert_refused()
+        self.assertEqual(self.restored.read_text(), "private")
+
+    def test_rollback_does_not_erase_an_edit_after_checkout(self):
+        git = SYNC.git
+
+        def edit_after_checkout(repo, *args, **kwargs):
+            result = git(repo, *args, **kwargs)
+            if args[0] == "checkout":
+                self.tracked.write_text("late edit")
+            return result
+
+        with patch.object(SYNC, "git", side_effect=edit_after_checkout), patch.object(sys, "stderr"):
+            result = SYNC.cmd_rollback(self.repo, self.policy, None, None)
+        self.assertEqual(self.tracked.read_text(), "late edit")
+        self.assertNotEqual(result, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.restart.assert_not_called()
+
+    def test_clean_rollback_still_restores_the_tag(self):
+        (self.repo / ".git/info/exclude").write_text("cache\n")
+        (self.repo / "cache").write_text("unrelated")
+        self.assertEqual(SYNC.cmd_rollback(self.repo, self.policy, None, None), 0)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "backup/pre-upgrade-test"))
+        self.assertEqual(self.tracked.read_text(), "old")
+        self.assertEqual(self.restored.read_text(), "original")
+        self.assertEqual((self.repo / "cache").read_text(), "unrelated")
+        self.restart.assert_called_once_with(self.policy)
+
+
 class TestSelectiveSyncPolicy(unittest.TestCase):
     def setUp(self):
         self.policy = SYNC.load_policy(REPO_ROOT)

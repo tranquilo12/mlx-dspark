@@ -478,9 +478,29 @@ def cmd_rollback(repo: Path, policy: dict, tag: str | None, log_path: Path | Non
     if not target_tag:
         print("No backup/pre-upgrade-* tags found.", file=sys.stderr)
         return 1
+    dirty = git(repo, "status", "--porcelain", "--untracked-files=normal").stdout.strip()
+    if dirty:
+        print(f"ERROR: Cannot roll back {repo} with uncommitted changes:\n{dirty}", file=sys.stderr)
+        return 1
     print(f"Rolling back {policy['local_branch']} to {target_tag}...", flush=True)
-    git(repo, "checkout", policy["local_branch"])
-    git(repo, "reset", "--hard", target_tag)
+    git(repo, "checkout", "--no-overwrite-ignore", policy["local_branch"])
+    # Even reset --keep can overwrite ignored files that the backup tracks.
+    added = git(repo, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A",
+                "HEAD", target_tag, "--").stdout
+    for name in added.split("\0"):
+        if not name:
+            continue
+        path = Path(name)
+        if os.path.lexists(repo / path) or any(
+            (repo / parent).is_file() or (repo / parent).is_symlink() for parent in path.parents
+        ):
+            print(f"ERROR: Rollback can overwrite a local file at {name}", file=sys.stderr)
+            return 1
+    # Git must also protect edits that arrive after the status check.
+    reset = git(repo, "reset", "--keep", target_tag, check=False)
+    if reset.returncode:
+        print(f"ERROR: Cannot roll back to {target_tag}: {reset.stderr.strip()}", file=sys.stderr)
+        return 1
     ok, detail = restart_and_verify_server(policy)
     log_line(log_path, f"ROLLBACK to {target_tag}: ok={ok} ({detail})")
     print(f"Rollback complete: ok={ok} ({detail})")
