@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -140,6 +140,70 @@ class TestWorkerIdle(unittest.TestCase):
         with patch.object(SYNC, "fetch_json", side_effect=responses) as fetch, patch.object(SYNC.time, "sleep"):
             self.assertTrue(SYNC.wait_until_idle(self.policy)[0])
             self.assertEqual(fetch.call_count, 3)
+
+
+class TestWorkerRestart(unittest.TestCase):
+    def setUp(self):
+        self.policy = SYNC.load_policy(REPO_ROOT) | {
+            "expected_target": "mlx-community/Qwen3-8B-8bit",
+            "health_url": "http://127.0.0.2:19999/health",
+            "metrics_url": "http://127.0.0.2:19999/metrics",
+        }
+        self.launch = self.enterContext(patch.object(SYNC, "run"))
+        self.launch.return_value.returncode = 0
+        self.fetch = self.enterContext(patch.object(SYNC, "fetch_json"))
+        self.enterContext(patch.object(SYNC.time, "sleep"))
+        self.health = {
+            "status": "ok", "model": "Qwen3-8B-8bit", "target": self.policy["expected_target"],
+            "mode": "dflash", "turbo": None,
+        }
+        self.metrics = {"active_requests": 0, "queued_requests": 0}
+        self.turbo = {"enabled": True, "mega_moe": True, "drafter_turbo": True}
+
+    def test_healthy_qwen_needs_no_inkling_flags(self):
+        self.fetch.side_effect = [{"status": "loading"}, self.health, self.metrics]
+        ok, detail = SYNC.restart_and_verify_server(self.policy)
+        self.assertTrue(ok, detail)
+        self.launch.assert_called_once()
+        self.assertEqual(self.fetch.call_args_list, [
+            call(self.policy["health_url"]), call(self.policy["health_url"]),
+            call(self.policy["metrics_url"]),
+        ])
+
+    def test_wrong_or_missing_model_fails_even_with_turbo(self):
+        for mismatch in (
+            {"model": "Other"}, {"model": None}, {"target": "other/Qwen3-8B-8bit"}, {"target": None},
+        ):
+            with self.subTest(mismatch=mismatch):
+                self.fetch.side_effect = [self.health | {"turbo": self.turbo} | mismatch, self.metrics]
+                self.assertFalse(SYNC.restart_and_verify_server(self.policy)[0])
+
+    def test_no_restart_without_expected_target(self):
+        del self.policy["expected_target"]
+        self.fetch.side_effect = [self.health, self.metrics]
+        self.assertFalse(SYNC.restart_and_verify_server(self.policy)[0])
+        self.launch.assert_not_called()
+
+    def test_inkling_base_variant_and_local_copy_keep_turbo_checks(self):
+        for target in ("thinkingmachines/Inkling-2-Mini", "OpenUncensored/Inkling-2-Mini-Uncensored", "/tmp/renamed"):
+            self.policy["expected_target"] = target
+            health = self.health | {
+                "target": target, "model": Path(target).name, "target_bits_supported": target == "/tmp/renamed",
+            }
+            with self.subTest(target=target):
+                self.fetch.side_effect = [health | {"turbo": self.turbo}, self.metrics]
+                self.assertTrue(SYNC.restart_and_verify_server(self.policy)[0])
+                for key in self.turbo:
+                    self.fetch.side_effect = [health | {"turbo": self.turbo | {key: False}}, self.metrics]
+                    self.assertFalse(SYNC.restart_and_verify_server(self.policy)[0])
+                self.fetch.side_effect = [health, self.metrics]
+                self.assertFalse(SYNC.restart_and_verify_server(self.policy)[0])
+
+    def test_metrics_must_still_report_both_counts_after_restart(self):
+        for metrics in (None, {"active_requests": 0}, self.metrics | {"queued_requests": False}):
+            with self.subTest(metrics=metrics):
+                self.fetch.side_effect = [self.health | {"turbo": self.turbo}, metrics]
+                self.assertFalse(SYNC.restart_and_verify_server(self.policy)[0])
 
 
 class TestSelectiveSyncPolicy(unittest.TestCase):

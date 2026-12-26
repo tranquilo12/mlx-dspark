@@ -348,6 +348,10 @@ def fetch_upstream_safe(repo: Path, remote: str, retries: int = 2, wait_s: float
 
 
 def restart_and_verify_server(policy: dict, timeout_s: float = 90.0) -> tuple[bool, str]:
+    expected = policy.get("expected_target")
+    if not expected:
+        return False, "Cannot verify a restart without the configured worker model"
+    expected_id = expected.rsplit("/", 1)[-1]
     uid = os.getuid()
     label = policy["launchd_label"]
     res = run(["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"], check=False)
@@ -363,15 +367,19 @@ def restart_and_verify_server(policy: dict, timeout_s: float = 90.0) -> tuple[bo
             st = h.get("status")
             last_status = f"status={st} loading={h.get('loading')}"
             if st == "ok" and not h.get("loading"):
-                turbo = h.get("turbo") or {}
-                if not turbo.get("enabled"):
-                    return False, f"/health reports turbo.enabled={turbo.get('enabled')} (expected True)"
-                if not turbo.get("mega_moe") or not turbo.get("drafter_turbo"):
-                    return False, f"/health reports degraded turbo state: {turbo}"
-                m = fetch_json(policy["metrics_url"])
-                if m is None or "active_requests" not in m:
-                    return False, "/metrics missing MLXMonitor active_requests hook"
-                return True, f"healthy: turbo={turbo}"
+                target = h.get("target")
+                if (h.get("model") != expected_id or not isinstance(target, str)
+                        or target.rstrip("/") != expected):
+                    return False, f"/health reports model={h.get('model')} target={target}, expected {expected}"
+                # The worker also identifies local Inkling copies with a different directory name.
+                if "inkling" in expected_id.lower() or h.get("target_bits_supported") is True:
+                    turbo = h.get("turbo")
+                    required = ("enabled", "mega_moe", "drafter_turbo")
+                    if not isinstance(turbo, dict) or not all(turbo.get(k) is True for k in required):
+                        return False, f"/health reports degraded turbo state: {turbo}"
+                if request_counts(fetch_json(policy["metrics_url"])) is None:
+                    return False, "Invalid active or queued request count in /metrics"
+                return True, f"healthy: model={expected_id}, turbo={h.get('turbo')}"
         time.sleep(2.0)
     return False, f"timed out after {timeout_s:.0f}s waiting for healthy server ({last_status})"
 
