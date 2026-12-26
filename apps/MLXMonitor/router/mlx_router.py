@@ -104,7 +104,6 @@ class PoolState:
         self.backends: dict[int, Backend] = {}
         self.sticky_affinity: dict[str, tuple[int, float]] = {}  # prefix_key -> (port, ts)
         self.known_models: dict[str, dict[str, Any]] = {}  # model_id -> metadata
-        self.last_models_json_hash: str = ""
         self.lock = asyncio.Lock()
         self.probe_client: httpx.AsyncClient | None = None
         self.proxy_client: httpx.AsyncClient | None = None
@@ -243,48 +242,47 @@ class PoolState:
             }
             models_list.append(entry)
 
-        doc = {
-            "providers": {
-                "inkling-local": {
-                    "baseUrl": f"http://{ROUTER_HOST}:{ROUTER_PORT}/v1",
-                    "api": "openai-completions",
-                    "apiKey": "mlx-dspark",
-                    "models": models_list,
-                }
-            }
+        managed = {
+            "baseUrl": f"http://{ROUTER_HOST}:{ROUTER_PORT}/v1",
+            "api": "openai-completions",
+            "apiKey": "mlx-dspark",
+            "models": models_list,
         }
-        serialized = json.dumps(doc, indent=2) + "\n"
-        digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-        if digest == self.last_models_json_hash:
-            return
-
-        # Also avoid rewriting if file on disk already matches
         try:
-            if PI_MODELS_PATH.exists() and PI_MODELS_PATH.read_text(encoding="utf-8") == serialized:
-                self.last_models_json_hash = digest
+            path = PI_MODELS_PATH.resolve()
+            try:
+                original = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                original = None
+            doc = json.loads(original) if original is not None else {}
+            if not isinstance(doc, dict) or not isinstance(doc.setdefault("providers", {}), dict):
+                raise ValueError("Expected a JSON object with a providers object")
+            local = doc["providers"].setdefault("inkling-local", {})
+            if not isinstance(local, dict):
+                raise ValueError("Expected an inkling-local object")
+            if all(local.get(key) == value for key, value in managed.items()):
                 return
-        except Exception:
-            pass
-
-        try:
-            PI_MODELS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(prefix=".models.", suffix=".json", dir=str(PI_MODELS_PATH.parent))
+            local.update(managed)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".models.", suffix=".json", dir=path.parent)
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(serialized)
-                os.replace(tmp_path, PI_MODELS_PATH)
-                self.last_models_json_hash = digest
-                print(
-                    f"[mlx-router] synced {PI_MODELS_PATH} with models: {[m['id'] for m in models_list]}",
-                    flush=True,
-                )
-            except Exception:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-                raise
-        except Exception as e:
+                    json.dump(doc, f, indent=2)
+                    f.write("\n")
+                # Another client can edit the shared file while we prepare the update.
+                if original is None:
+                    os.link(tmp_path, path)
+                elif path.read_text(encoding="utf-8") == original:
+                    os.replace(tmp_path, path)
+                else:
+                    return
+            finally:
+                Path(tmp_path).unlink(missing_ok=True)
+            print(
+                f"[mlx-router] synced {PI_MODELS_PATH} with models: {[m['id'] for m in models_list]}",
+                flush=True,
+            )
+        except (OSError, ValueError) as e:
             print(f"[mlx-router] warn: failed syncing {PI_MODELS_PATH}: {e}", file=sys.stderr, flush=True)
 
     async def acquire_backend(
