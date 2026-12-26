@@ -212,8 +212,15 @@ for chunk in stream:
 #### Claude Code (Native Anthropic `/v1/messages` API)
 
 ```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:18128 claude
+model=Inkling-2-Mini
+ANTHROPIC_BASE_URL=http://127.0.0.1:18128 ANTHROPIC_AUTH_TOKEN=mlx-dspark \
+  ANTHROPIC_MODEL="$model" ANTHROPIC_DEFAULT_OPUS_MODEL="$model" \
+  ANTHROPIC_DEFAULT_SONNET_MODEL="$model" ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" \
+  ANTHROPIC_DEFAULT_FABLE_MODEL="$model" claude
 ```
+
+Set `model` to an ID from `/v1/models`. The router returns HTTP 503 if no ready worker serves the requested model.
+Use `Inkling-2-Mini@18130` to select a specific worker. A retry can use another replica of the same checkpoint only for requests without a port.
 
 #### T3 Code / T3-Voice (`Inkling Local`)
 

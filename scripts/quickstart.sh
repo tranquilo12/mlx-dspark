@@ -182,7 +182,7 @@ INSTALL_ARGS=(--model "$MODEL" --precision "$PRECISION" --wait-timeout "$WAIT_TI
 MODEL_ID="${MODEL##*/}"
 echo ""
 echo "Ready! Quick ways to use your local server:"
-echo "  • Claude Code : ANTHROPIC_BASE_URL=http://127.0.0.1:18128 claude"
+printf '  • Claude Code : model=%q; ANTHROPIC_BASE_URL=http://127.0.0.1:18128 ANTHROPIC_AUTH_TOKEN=mlx-dspark ANTHROPIC_MODEL="$model" ANTHROPIC_DEFAULT_OPUS_MODEL="$model" ANTHROPIC_DEFAULT_SONNET_MODEL="$model" ANTHROPIC_DEFAULT_HAIKU_MODEL="$model" ANTHROPIC_DEFAULT_FABLE_MODEL="$model" claude\n' "$MODEL_ID"
 echo "  • OpenAI API  : http://127.0.0.1:18128/v1  (model: $MODEL_ID)"
 echo "  • Re-verify   : mlx-dspark-doctor"
 if [[ "$MACOS_MAJOR" -ge 26 && "$NO_UI" -eq 0 ]]; then

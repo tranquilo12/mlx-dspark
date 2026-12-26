@@ -72,6 +72,7 @@ class Backend:
     pid: int | None = None
     status: str = "unknown"
     model: str = ""
+    target: str = ""
     mode: str = ""
     drafter: str | None = None
     precision: str | None = None
@@ -171,6 +172,7 @@ class PoolState:
                 b.status = str(health.get("status") or "unknown")
                 b.pid = health.get("pid")
                 b.model = str(health.get("model") or "")
+                b.target = str(health.get("target") or "")
                 b.mode = str(health.get("mode") or "")
                 b.drafter = health.get("drafter")
                 turbo = health.get("turbo") or {}
@@ -290,6 +292,9 @@ class PoolState:
         requested_model: str | None,
         prefix_key: str | None,
         exclude_ports: set[int] | None = None,
+        *,
+        retry_target: str | None = None,
+        load_model: bool = False,
     ) -> tuple[Backend | None, str | None]:
         """Select the least-busy matching ready backend (preferring sticky prefix-cache affinity
         when that backend is free) and atomically increment `in_flight`."""
@@ -305,29 +310,19 @@ class PoolState:
                 clean_model = base
 
         async with self.lock:
-            ready = [b for b in self.backends.values() if b.is_ready and b.port not in exclude]
-            if not ready:
-                return None, clean_model
-
-            if pinned_port is not None:
-                pinned = [b for b in ready if b.port == pinned_port]
-                candidates = pinned if pinned else []
-            elif clean_model:
+            candidates = [
+                b for b in self.backends.values()
+                if b.is_ready and b.port not in exclude
+                and (pinned_port is None or b.port == pinned_port)
+                and (retry_target is None or (b.target or b.model) == retry_target)
+            ]
+            # /admin/load names a new checkpoint, not the currently loaded model.
+            if clean_model and not load_model:
                 want = clean_model.lower()
-                exact = [b for b in ready if b.model.lower() == want]
-                if exact:
-                    candidates = exact
-                else:
-                    # Handle legacy/alias model slugs (e.g. inkling-2-mini-atomicchat) when
-                    # all deployed replicas serve one Inkling model
-                    distinct = {b.model for b in ready}
-                    if len(distinct) == 1:
-                        candidates = ready
-                    else:
-                        partial = [b for b in ready if want in b.model.lower() or b.model.lower() in want]
-                        candidates = partial if partial else ready
-            else:
-                candidates = ready
+                exact = [b for b in candidates if b.model.lower() == want or b.target == clean_model]
+                if not exact and want == "inkling-2-mini-atomicchat":
+                    exact = [b for b in candidates if b.model.lower() == "inkling-2-mini"]
+                candidates = exact
 
             if not candidates:
                 return None, clean_model
@@ -353,7 +348,7 @@ class PoolState:
             chosen.last_used = now
             if prefix_key:
                 self.sticky_affinity[prefix_key] = (chosen.port, now)
-            return chosen, clean_model
+            return chosen, chosen.model if requested_model and not load_model else clean_model
 
     async def release_backend(self, backend: Backend, failed: bool = False) -> None:
         async with self.lock:
@@ -492,7 +487,9 @@ async def proxy_request(request: Request) -> Response:
             if isinstance(parsed, dict):
                 payload = parsed
                 m = parsed.get("model")
-                if isinstance(m, str) and m.strip():
+                if "model" in parsed:
+                    if not isinstance(m, str) or not m.strip():
+                        return JSONResponse({"error": {"message": "Invalid model ID"}}, status_code=400)
                     requested_model = m.strip()
         except Exception:
             pass
@@ -510,15 +507,22 @@ async def proxy_request(request: Request) -> Response:
     tried: set[int] = set()
     last_error: str = "no ready mlx-dspark backends available"
 
+    retry_target = None
+    load_model = path.rstrip("/") == "/admin/load"
     for _attempt in range(4):
-        backend, clean_model = await pool.acquire_backend(requested_model, prefix_key, exclude_ports=tried)
+        backend, clean_model = await pool.acquire_backend(
+            requested_model, prefix_key, exclude_ports=tried,
+            retry_target=retry_target, load_model=load_model,
+        )
         if backend is None:
             break
         tried.add(backend.port)
+        if not load_model:
+            retry_target = backend.target or backend.model
 
         body_to_send = raw_body
         # Rewrite model if stripped `@port` or mapped alias to backend's actual model id
-        if payload is not None and clean_model and clean_model != requested_model:
+        if payload is not None and clean_model and clean_model != payload.get("model"):
             updated = dict(payload)
             updated["model"] = clean_model
             body_to_send = json.dumps(updated).encode("utf-8")
