@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -98,6 +99,47 @@ class TestWorkerConfiguration(unittest.TestCase):
             with self.subTest(options=options):
                 self.assertEqual(self.invoke(*options), 0)
                 self.assertEqual(self.upgrade.call_args.args[1], self.policy)
+
+
+class TestWorkerIdle(unittest.TestCase):
+    def setUp(self):
+        self.policy = SYNC.load_policy(REPO_ROOT)
+        self.idle = {"active_requests": 0, "queued_requests": 0}
+
+    def test_request_failures_never_prove_idle(self):
+        http_error = urllib.error.HTTPError(self.policy["metrics_url"], 503, "busy", {}, None)
+        for error in (TimeoutError(), http_error):
+            with self.subTest(error=error), patch.object(SYNC.urllib.request, "urlopen", side_effect=error):
+                self.assertFalse(SYNC.wait_until_idle(self.policy)[0])
+        with patch.object(SYNC.urllib.request, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = b"{"
+            self.assertFalse(SYNC.wait_until_idle(self.policy)[0])
+
+    def test_requires_both_nonnegative_integer_counts(self):
+        for metrics in (
+            None, [], {}, {"active_requests": 0}, {"queued_requests": 0},
+            *(self.idle | {key: value} for key in self.idle
+              for value in (None, False, 0.1, "0", -1)),
+        ):
+            with (
+                self.subTest(metrics=metrics),
+                patch.object(SYNC, "fetch_json", return_value=metrics),
+            ):
+                self.assertFalse(SYNC.wait_until_idle(self.policy, max_wait_s=1)[0])
+
+    def test_no_wait_still_checks_for_in_flight_or_queued_requests(self):
+        for key in self.idle:
+            with self.subTest(key=key), patch.object(SYNC, "fetch_json", return_value=self.idle | {key: 1}):
+                self.assertFalse(SYNC.wait_until_idle(self.policy, max_wait_s=0)[0])
+        with patch.object(SYNC, "fetch_json", return_value=self.idle) as fetch:
+            self.assertTrue(SYNC.wait_until_idle(self.policy, max_wait_s=0)[0])
+            fetch.assert_called_once_with(self.policy["metrics_url"], timeout=3.0)
+
+    def test_waits_for_active_and_queued_requests_to_finish(self):
+        responses = [self.idle | {"active_requests": 1}, self.idle | {"queued_requests": 1}, self.idle]
+        with patch.object(SYNC, "fetch_json", side_effect=responses) as fetch, patch.object(SYNC.time, "sleep"):
+            self.assertTrue(SYNC.wait_until_idle(self.policy)[0])
+            self.assertEqual(fetch.call_count, 3)
 
 
 class TestSelectiveSyncPolicy(unittest.TestCase):

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import http.client
 import ipaddress
 import json
 import os
@@ -295,24 +296,31 @@ def rebuild_native_extension(repo: Path, py_exe: Path) -> bool:
 def fetch_json(url: str, timeout: float = 4.0) -> dict | None:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
-            return json.loads(r.read().decode())
-    except Exception:
+            data = json.loads(r.read().decode())
+            return data if isinstance(data, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
         return None
 
 
+def request_counts(metrics: dict | None) -> tuple[int, int] | None:
+    if not isinstance(metrics, dict):
+        return None
+    counts = metrics.get("active_requests"), metrics.get("queued_requests")
+    if not all(type(count) is int and count >= 0 for count in counts):
+        return None
+    return counts
+
+
 def wait_until_idle(policy: dict, max_wait_s: float = 180.0) -> tuple[bool, str]:
-    if max_wait_s <= 0:
-        return True, "idle wait skipped"
-    deadline = time.time() + max_wait_s
+    deadline = time.monotonic() + max_wait_s
     while True:
-        m = fetch_json(policy["metrics_url"], timeout=3.0)
-        if m is None:
-            return True, "server not reachable (safe to restart)"
-        active = int(m.get("active_requests", 0) or 0)
-        queued = int(m.get("queued_requests", 0) or 0)
+        counts = request_counts(fetch_json(policy["metrics_url"], timeout=3.0))
+        if counts is None:
+            return False, "Cannot verify active and queued requests from /metrics"
+        active, queued = counts
         if active == 0 and queued == 0:
             return True, "idle (0 active, 0 queued)"
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return False, f"still busy after {max_wait_s:.0f}s (active={active}, queued={queued})"
         print(f"Waiting for in-flight request(s) to finish (active={active}, queued={queued})...", flush=True)
         time.sleep(3.0)
