@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import argparse
 import glob
+import ipaddress
 import json
 import os
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -28,6 +31,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 SCRIPT_REPO = Path(__file__).resolve().parents[1]
 DEFAULT_BASE_DIR = Path.home() / ".local" / "share" / "inkling-mlx"
@@ -50,6 +54,49 @@ def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 
 def load_policy(repo: Path) -> dict:
     return json.loads((repo / ".local-upgrade-policy.json").read_text())
+
+
+def worker_policy(policy: dict, *, status_only: bool) -> dict:
+    """Use the same worker for the idle check, restart verification and rollback."""
+    label = policy["launchd_label"]
+    path = Path.home() / "Library/LaunchAgents" / f"{label}.plist"
+    try:
+        with path.open("rb") as fp:
+            agent = plistlib.load(fp)
+    except FileNotFoundError:
+        if status_only:
+            return policy
+        raise
+    if not isinstance(agent, dict) or agent.get("Label") != label:
+        raise ValueError(f"Expected LaunchAgent {label}")
+    args = agent.get("ProgramArguments")
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args) or "serve" not in args:
+        raise ValueError("Invalid worker ProgramArguments")
+
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--model")
+    worker, _ = parser.parse_known_args(args[args.index("serve") + 1:])
+    host = worker.host
+    if not host or not worker.port or not 1 <= worker.port <= 65535:
+        raise ValueError("Invalid worker host or port")
+    if ":" in host:
+        address = ipaddress.IPv6Address(host)
+        host = "[::1]" if address.is_unspecified else f"[{address}]"
+    elif host == "0.0.0.0":
+        host = "127.0.0.1"
+    elif not re.fullmatch(r"[a-zA-Z0-9._-]+", host):
+        raise ValueError("Invalid worker host")
+    if not worker.model or not worker.model.rstrip("/").strip():
+        raise ValueError("Missing worker model")
+    base = f"http://{host}:{worker.port}"
+    return {
+        **policy,
+        "health_url": f"{base}/health",
+        "metrics_url": f"{base}/metrics",
+        "expected_target": worker.model.rstrip("/"),
+    }
 
 
 def load_state(state_path: Path) -> dict:
@@ -684,6 +731,12 @@ def main() -> int:
 
     repo = args.repo.resolve()
     policy = load_policy(repo)
+    if args.status or args.rollback is not None or (args.apply and not args.ci and not args.no_restart):
+        try:
+            policy = worker_policy(policy, status_only=args.status)
+        except (OSError, ValueError, plistlib.InvalidFileException, ExpatError, argparse.ArgumentError) as exc:
+            print(f"ERROR: Cannot read worker configuration: {exc}", file=sys.stderr)
+            return 1
     py_exe = args.python or (Path(sys.executable) if args.ci else (DEFAULT_VENV_PY if DEFAULT_VENV_PY.exists() else Path(sys.executable)))
     state_path = None if args.ci else (DEFAULT_BASE_DIR / "upgrade-state.json")
     log_path = None if args.ci else (DEFAULT_BASE_DIR / "upgrade.log")

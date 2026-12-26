@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import plistlib
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,6 +27,77 @@ def _load_sync_module():
 
 
 SYNC = _load_sync_module()
+
+
+class TestWorkerConfiguration(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        self.enterContext(patch.object(Path, "home", return_value=home))
+        self.policy = SYNC.load_policy(REPO_ROOT)
+        self.plist = home / "Library/LaunchAgents" / (self.policy["launchd_label"] + ".plist")
+        self.plist.parent.mkdir(parents=True)
+        self.upgrade = self.enterContext(patch.object(SYNC, "cmd_upgrade", return_value=0))
+        self.status = self.enterContext(patch.object(SYNC, "cmd_status", return_value=0))
+        self.rollback = self.enterContext(patch.object(SYNC, "cmd_rollback", return_value=0))
+
+    def launch_agent(self, host="127.0.0.2", port="19999"):
+        return {
+            "Label": self.policy["launchd_label"],
+            "ProgramArguments": [
+                "/bin/mlx-dspark", "serve", "--model", "mlx-community/Qwen3-8B-8bit",
+                "--mode", "dflash", "--host", host, "--port", port, "--max-batch", "1",
+            ],
+        }
+
+    def invoke(self, *options):
+        with patch.object(sys, "argv", ["sync", *options]):
+            return SYNC.main()
+
+    def test_local_operations_use_the_installed_worker(self):
+        self.plist.write_bytes(plistlib.dumps(self.launch_agent()))
+        for option, command in (
+            ("--apply", self.upgrade), ("--status", self.status), ("--rollback", self.rollback),
+        ):
+            with self.subTest(option=option):
+                self.assertEqual(self.invoke(option), 0)
+                policy = command.call_args.args[1]
+                self.assertEqual(policy["metrics_url"], "http://127.0.0.2:19999/metrics")
+                self.assertEqual(policy["health_url"], "http://127.0.0.2:19999/health")
+                self.assertEqual(policy["expected_target"], "mlx-community/Qwen3-8B-8bit")
+
+    def test_wildcard_binds_use_loopback_and_ipv6_uses_brackets(self):
+        for host, address in (("0.0.0.0", "127.0.0.1"), ("::", "[::1]"), ("::2", "[::2]")):
+            with self.subTest(host=host):
+                self.plist.write_bytes(plistlib.dumps(self.launch_agent(host=host)))
+                self.assertEqual(self.invoke("--apply"), 0)
+                policy = self.upgrade.call_args.args[1]
+                self.assertEqual(policy["health_url"], f"http://{address}:19999/health")
+
+    def test_missing_or_invalid_worker_config_blocks_restart(self):
+        for data in (
+            None, b"invalid", plistlib.dumps({}),
+            plistlib.dumps(self.launch_agent(port="65536")),
+            plistlib.dumps(self.launch_agent(host="127.0.0.1/path")),
+            plistlib.dumps(self.launch_agent() | {"Label": "another"}),
+        ):
+            with self.subTest(data=data), patch.object(sys, "stderr"):
+                if data is not None:
+                    self.plist.write_bytes(data)
+                self.assertNotEqual(self.invoke("--apply"), 0)
+                self.assertNotEqual(self.invoke("--rollback"), 0)
+                self.upgrade.assert_not_called()
+                self.rollback.assert_not_called()
+
+    def test_status_defaults_and_non_restart_paths_do_not_require_a_worker(self):
+        self.assertEqual(self.invoke("--status"), 0)
+        self.assertEqual(self.status.call_args.args[1], self.policy)
+        self.plist.write_bytes(b"invalid")
+        for options in (("--apply", "--ci"), ("--apply", "--no-restart"), ("--check",)):
+            with self.subTest(options=options):
+                self.assertEqual(self.invoke(*options), 0)
+                self.assertEqual(self.upgrade.call_args.args[1], self.policy)
 
 
 class TestSelectiveSyncPolicy(unittest.TestCase):
