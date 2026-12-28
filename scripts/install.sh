@@ -20,6 +20,7 @@ MODEL="thinkingmachines/Inkling-2-Mini"
 PORT="18129"
 HOST="127.0.0.1"
 CONTEXT_WINDOW="65536"
+CTX_EXPLICIT=0
 PREFIX_RUNGS="2048"
 REASONING_EFFORT="high"
 PRECISION="qvgo8"
@@ -35,7 +36,7 @@ while [[ $# -gt 0 ]]; do
     --model) MODEL="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
-    --context-window) CONTEXT_WINDOW="$2"; shift 2 ;;
+    --context-window) CONTEXT_WINDOW="$2"; CTX_EXPLICIT=1; shift 2 ;;
     --reasoning-effort) REASONING_EFFORT="$2"; shift 2 ;;
     --precision) PRECISION="$2"; shift 2 ;;
     --no-ui) INSTALL_UI=0; shift ;;
@@ -52,6 +53,11 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ "$CTX_EXPLICIT" -eq 0 && "$MODEL" == *[Qq]wen4* ]]; then
+  CONTEXT_WINDOW="32768"
+  PREFIX_RUNGS="4096"
+fi
 
 echo "==> Installing mlx-dspark Turbo ($PRECISION) + Router + MLXMonitor from $REPO_DIR"
 mkdir -p "$BASE_DIR" "$BIN_DIR" "$LOCAL_BIN" "$LAUNCH_DIR"
@@ -70,20 +76,28 @@ else
 fi
 
 VENV_PY="$VENV_DIR/bin/python"
+QWEN4_MLX_LM_PIN="git+https://github.com/ml-explore/mlx-lm.git@7b35ab57159442082a64f0a8282ea61b4940cd17"
 echo "[2/6] Installing editable mlx-dspark from $REPO_DIR..."
-if "$VENV_PY" -c "import mlx, mlx_lm, mlx_vlm" >/dev/null 2>&1; then
+if "$VENV_PY" -c "import mlx, mlx_lm, mlx_lm.models.qwen4_exp, mlx_vlm, nanobind" >/dev/null 2>&1; then
   uv pip install --python "$VENV_PY" --no-deps -e "$REPO_DIR"
 else
+  if [[ -n "$OFFLINE_FLAG" ]]; then
+    echo "ERROR: --offline set, but venv is missing required packages (mlx_lm.models.qwen4_exp or nanobind)." >&2
+    exit 1
+  fi
+  uv pip install --python "$VENV_PY" "mlx-lm @ $QWEN4_MLX_LM_PIN" nanobind
   uv pip install --python "$VENV_PY" -e "$REPO_DIR"
 fi
 
-# 2. Build native C++/Metal MegaMoE extension
-echo "[3/6] Building native C++/Metal _inkling_turbo_moe extension..."
+# 2. Build native C++/Metal extensions (Inkling MegaMoE + Qwen4 Turbo M3-OFF)
+echo "[3/6] Building native C++/Metal _inkling_turbo_moe and _qwen4_turbo extensions..."
 if ! command -v cmake >/dev/null 2>&1; then
-  echo "WARNING: cmake not found (brew install cmake) — skipping native MegaMoE build (Python fused fallback active)." >&2
+  echo "WARNING: cmake not found (brew install cmake) — skipping native builds (Python fallback active)." >&2
 else
   "$VENV_PY" "$REPO_DIR/native/turbo_moe/build.py"
+  "$VENV_PY" "$REPO_DIR/native/qwen4_turbo/build.py"
   "$VENV_PY" -c "import mlx.core as mx; print(mx.__version__)" > "$REPO_DIR/.mlx-version"
+  "$VENV_PY" -c "import mlx_lm.models.qwen4_exp, mlx_dspark._inkling_turbo_moe as m, mlx_dspark.qwen4.native._qwen4_turbo as q; assert not hasattr(q, 'qsa_sparse_forward'); print('NATIVE_IMPORTS_OK', hasattr(m, 'TurboMoELayer'), hasattr(q, 'TurboMoEHCLayer'))"
 fi
 
 # 3. Install LaunchAgent for local.inkling-mlx server (wait cleanly for GPU teardown)
@@ -168,7 +182,7 @@ if launchctl print "gui/$UID_NUM/local.inkling-mlx" >/dev/null 2>&1; then
 fi
 launchctl bootstrap "gui/$UID_NUM" "$SERVER_PLIST"
 launchctl enable "gui/$UID_NUM/local.inkling-mlx"
-launchctl kickstart -k "gui/$UID_NUM/local.inkling-mlx"
+# RunAtLoad starts the worker once.
 
 # 4. Install CLI wrappers (mlx-dspark-upgrade, mlx-dspark-doctor) + optional daily upgrader
 cat > "$BIN_DIR/mlx-dspark-upgrade" <<EOF
@@ -180,7 +194,7 @@ ln -sf "$BIN_DIR/mlx-dspark-upgrade" "$LOCAL_BIN/mlx-dspark-upgrade"
 
 cat > "$BIN_DIR/mlx-dspark-doctor" <<EOF
 #!/usr/bin/env bash
-exec python3 "$REPO_DIR/scripts/doctor.py" "\$@"
+exec "$VENV_PY" "$REPO_DIR/scripts/doctor.py" "\$@"
 EOF
 chmod +x "$BIN_DIR/mlx-dspark-doctor"
 ln -sf "$BIN_DIR/mlx-dspark-doctor" "$LOCAL_BIN/mlx-dspark-doctor"
@@ -254,7 +268,7 @@ fi
 if [[ "$VERIFY_AFTER" -eq 1 ]]; then
   echo ""
   echo "==> Waiting for model download & warmup, then running live validation..."
-  python3 "$REPO_DIR/scripts/doctor.py" --worker-url "http://$HOST:$PORT" --wait "$WAIT_TIMEOUT"
+  "$VENV_PY" "$REPO_DIR/scripts/doctor.py" --worker-url "http://$HOST:$PORT" --wait "$WAIT_TIMEOUT"
 else
   echo ""
   echo "==> Done! Server loading in background at http://$HOST:$PORT (router at http://127.0.0.1:18128)"

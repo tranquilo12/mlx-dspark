@@ -73,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.toolTip = "MLX Spark — Local Apple Silicon Inference"
+            button.toolTip = "MLXMonitor — Local Apple Silicon Inference"
         }
 
         store.onMenuBarChanged = { [weak self] presentation in
@@ -86,9 +86,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         store.start()
+        if !CommandLine.arguments.contains("--login") {
+            store.connectServices()
+            openHUD()
+        }
         if let button = item.button {
             statusBarRenderer.apply(store.currentMenuBar, to: button)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        store.connectServices()
+        if hudPanel?.isVisible != true { openHUD() }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -354,7 +364,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func showQuickContextMenu() {
         guard let item = statusItem else { return }
         let menu = NSMenu()
-        menu.addItem(withTitle: (hudPanel?.isVisible == true) ? "Hide MLX Spark" : "Open MLX Spark", action: #selector(menuToggleHUD), keyEquivalent: "")
+        menu.addItem(withTitle: (hudPanel?.isVisible == true) ? "Hide MLXMonitor" : "Open MLXMonitor", action: #selector(menuToggleHUD), keyEquivalent: "")
         menu.addItem(withTitle: store.isPinned ? "Unpin HUD" : "Pin HUD on Desktop", action: #selector(menuTogglePin), keyEquivalent: "")
         menu.addItem(.separator())
         let parallelItem = NSMenuItem(title: "Spawn Parallel Instance", action: #selector(menuSpawnParallel), keyEquivalent: "")
@@ -362,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(parallelItem)
         menu.addItem(withTitle: "Restart Primary (:18129)", action: #selector(menuRestartPrimary), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit MLX Spark", action: #selector(menuQuit), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit MLXMonitor", action: #selector(menuQuit), keyEquivalent: "q")
 
         for mi in menu.items { mi.target = self }
         item.menu = menu

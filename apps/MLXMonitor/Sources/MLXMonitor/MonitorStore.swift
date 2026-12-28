@@ -65,6 +65,7 @@ final class MonitorStore {
     var isPopoverOpen: Bool = false {
         didSet {
             if isPopoverOpen {
+                refreshLogin()
                 syncHudPropertiesFromLatest()
                 rescheduleLoopIfNeeded(forceRestart: true)
                 Task { @MainActor [weak self] in
@@ -100,6 +101,18 @@ final class MonitorStore {
     @ObservationIgnored private var currentLoopMode: LoopMode?
     @ObservationIgnored private var started: Bool = false
 
+    private struct PendingLaunch {
+        let repo: String
+        let slotBytes: UInt64
+        let contextWindow: Int
+        let startedAt: CFAbsoluteTime
+    }
+
+    @ObservationIgnored private var pendingLaunches: [Int: PendingLaunch] = [:]
+    @ObservationIgnored private var lastHardwareSampleAt: CFAbsoluteTime = 0
+    @ObservationIgnored private var previousSwapUsedBytes: UInt64? = nil
+    @ObservationIgnored private var lastSwapGrowthBytes: Int64 = 0
+    @ObservationIgnored private var selectedSpawnModelRepo: String = MonitorStore.defaultModelRepo
     @ObservationIgnored private var isRefreshing: Bool = false
     @ObservationIgnored private var pendingRefresh: Bool = false
     @ObservationIgnored private var pendingFullDiscovery: Bool = false
@@ -181,15 +194,60 @@ final class MonitorStore {
             : 0
     }
 
+    var activeSpawnModelRepo: String {
+        if let primary = latestInstances.first(where: { $0.isPrimary }),
+           let repo = primary.targetRepo, !repo.isEmpty {
+            return repo
+        }
+        return selectedSpawnModelRepo
+    }
+
+    private func admissionDecision(
+        for instancesList: [ModelInstanceSnapshot],
+        hw: HardwareSnapshot,
+        repo: String
+    ) -> AdmissionDecision {
+        let now = CFAbsoluteTimeGetCurrent()
+        let isStale = hw.totalMemoryBytes == 0 || lastHardwareSampleAt == 0 || (now - lastHardwareSampleAt) > 10.0
+        let freeBytes = hw.totalMemoryBytes > hw.usedMemoryBytes
+            ? (hw.totalMemoryBytes - hw.usedMemoryBytes)
+            : 0
+        let activeSlots: UInt64 = instancesList.reduce(0) { acc, inst in
+            guard inst.state.isReadyLike || inst.state.isLoadingLike else { return acc }
+            let sBytes = MemoryAdmission.slotBytes(
+                forRepo: inst.targetRepo ?? inst.modelName,
+                declaredSlotGiB: inst.slotGiB > 0 ? inst.slotGiB : nil
+            )
+            return acc &+ sBytes
+        }
+        let activePorts = Set(instancesList.filter { $0.state.isReadyLike || $0.state.isLoadingLike }.map(\.port))
+        let pendingBytes: UInt64 = pendingLaunches.reduce(0) { acc, item in
+            guard !activePorts.contains(item.key) else { return acc }
+            return acc &+ item.value.slotBytes
+        }
+        let nextBytes = MemoryAdmission.slotBytes(forRepo: repo)
+        return MemoryAdmission.evaluate(
+            physicalBytes: hw.totalMemoryBytes,
+            freeBytes: freeBytes,
+            pressure: hw.memoryPressure,
+            swapGrowthBytes: lastSwapGrowthBytes,
+            activeSlotBytes: activeSlots,
+            pendingSlotBytes: pendingBytes,
+            nextSlotBytes: nextBytes,
+            isStale: isStale
+        )
+    }
+
+    var parallelAdmissionDecision: AdmissionDecision {
+        admissionDecision(for: instances, hw: hardware, repo: activeSpawnModelRepo)
+    }
+
     var estimatedParallelSlotsRemaining: Int {
-        guard hardware.memoryPressure == .normal else { return 0 }
-        let bytesPerSlot: UInt64 = 24 * 1_073_741_824
-        guard freeMemoryBytes >= 26 * 1_073_741_824 else { return 0 }
-        return max(1, Int((freeMemoryBytes - 2 * 1_073_741_824) / bytesPerSlot))
+        parallelAdmissionDecision.remainingSlots
     }
 
     var canSafelySpawnParallel: Bool {
-        freeMemoryBytes >= 26 * 1_073_741_824 && hardware.memoryPressure == .normal
+        parallelAdmissionDecision.admit
     }
 
     // MARK: - Non-Observed AppKit Accessors
@@ -203,10 +261,7 @@ final class MonitorStore {
     }
 
     var canSafelySpawnParallelLive: Bool {
-        let free = latestHardware.totalMemoryBytes > latestHardware.usedMemoryBytes
-            ? (latestHardware.totalMemoryBytes - latestHardware.usedMemoryBytes)
-            : 0
-        return free >= 26 * 1_073_741_824 && latestHardware.memoryPressure == .normal
+        admissionDecision(for: latestInstances, hw: latestHardware, repo: activeSpawnModelRepo).admit
     }
 
     // MARK: - Kernel Event Watchers
@@ -458,9 +513,35 @@ final class MonitorStore {
         polled.sort { $0.port < $1.port }
 
         if let hwTask {
-            latestHardware = await hwTask.value
+            let newHw = await hwTask.value
+            if let prevSwap = previousSwapUsedBytes {
+                lastSwapGrowthBytes = newHw.swapUsedBytes >= prevSwap
+                    ? Int64(newHw.swapUsedBytes - prevSwap)
+                    : -Int64(prevSwap - newHw.swapUsedBytes)
+            } else {
+                lastSwapGrowthBytes = 0
+            }
+            previousSwapUsedBytes = newHw.swapUsedBytes
+            lastHardwareSampleAt = CFAbsoluteTimeGetCurrent()
+            latestHardware = newHw
         }
         latestInstances = polled
+        let nowTs = CFAbsoluteTimeGetCurrent()
+        for port in Array(pendingLaunches.keys) {
+            let settled = polled.first(where: { $0.port == port }).map { snap -> Bool in
+                if snap.state.isReadyLike { return true }
+                if case .error = snap.state { return true }
+                return false
+            } ?? false
+            let expired = pendingLaunches[port].map { (nowTs - $0.startedAt) > 180.0 } ?? true
+            if settled || expired {
+                pendingLaunches.removeValue(forKey: port)
+            }
+        }
+        if let primary = polled.first(where: { $0.isPrimary }),
+           let repo = primary.targetRepo, !repo.isEmpty {
+            selectedSpawnModelRepo = repo
+        }
         syncProcessWatchers(for: polled)
 
         if isPopoverOpen {
@@ -468,6 +549,7 @@ final class MonitorStore {
             if (now - lastFanCheck) >= 2.0 {
                 lastFanCheck = now
                 let fan = await ServerClient.fetchRouterFanStatus()
+                readySlots = fan.readySlots
                 latestFanStatus = fan.status
                 latestFanDetail = fan.detail
             }
@@ -548,31 +630,75 @@ final class MonitorStore {
 
     // MARK: - Quick Controls
 
-    func restartPrimary() {
-        showBanner("Restarting local.inkling-mlx (:18129)…")
-        let uid = getuid()
-        runDetachedProcess(
-            executable: "/bin/launchctl",
-            arguments: ["kickstart", "-k", "gui/\(uid)/\(Self.primaryLabel)"]
-        )
+    private(set) var changingService = false
+    private(set) var loginEnabled = false
+    private(set) var readySlots: Int?
+    private(set) var runningDoctor = false
+
+    func connectServices() {
         Task {
-            try? await Task.sleep(nanoseconds: 350_000_000)
-            await self.refreshNow(fullDiscovery: true)
+            let manager = LocalProcess.services
+            let failed = await Task.detached(priority: .utility) {
+                LocalService.allCases.filter { service in
+                    guard manager.installed(service) else { return false }
+                    do { try manager.perform(.start, on: service); return false }
+                    catch { return true }
+                }
+            }.value
+            if !failed.isEmpty { showBanner("Check the service logs in Settings.") }
+            await refreshNow(fullDiscovery: true)
         }
     }
 
-    func startPrimary() {
-        showBanner("Starting local.inkling-mlx (:18129)…")
-        let uid = getuid()
-        runDetachedProcess(
-            executable: "/bin/launchctl",
-            arguments: ["kickstart", "gui/\(uid)/\(Self.primaryLabel)"]
-        )
+    func refreshLogin() {
         Task {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            await self.refreshNow(fullDiscovery: true)
+            if let enabled = await Task.detached(operation: {
+                try? LocalProcess.services.loginEnabled()
+            }).value { loginEnabled = enabled }
         }
     }
+
+    func setLogin(_ enabled: Bool) {
+        Task {
+            do {
+                try await Task.detached { try LocalProcess.services.setLogin(enabled) }.value
+                loginEnabled = enabled
+            } catch { showBanner("Could not change Launch at Login.") }
+        }
+    }
+
+    func control(_ action: ServiceAction, _ service: LocalService) {
+        guard !changingService else { return }
+        changingService = true
+        Task {
+            defer { changingService = false }
+            do {
+                try await Task.detached { try LocalProcess.services.perform(action, on: service) }.value
+                showBanner("\(service.rawValue) · \(action.rawValue) request accepted")
+            } catch { showBanner("\(service.rawValue) · \(action.rawValue) failed. Check the log.") }
+            lastFanCheck = 0
+            await refreshNow(fullDiscovery: true)
+        }
+    }
+
+    func runDoctor() {
+        guard !runningDoctor else { return }
+        runningDoctor = true
+        let base = Self.baseDataDir
+        let url = URL(fileURLWithPath: base + "/doctor.txt")
+        Task {
+            defer { runningDoctor = false }
+            do {
+                _ = try await Task.detached(priority: .utility) {
+                    try LocalProcess.output(base + "/bin/mlx-dspark-doctor", [], report: url)
+                }.value
+                NSWorkspace.shared.open(url)
+            } catch { showBanner("Could not run mlx-dspark-doctor.") }
+        }
+    }
+
+    func restartPrimary() { control(.restart, .worker) }
+    func startPrimary() { control(.start, .worker) }
 
     func unloadInstance(port: Int) {
         guard let client = clients[port] else { return }
@@ -664,21 +790,38 @@ final class MonitorStore {
         }
     }
 
-    func spawnParallelInstance() {
+    func spawnParallelInstance(modelRepo: String? = nil, contextWindow: Int? = nil) {
         guard FileManager.default.isExecutableFile(atPath: Self.mlxDsparkBinary) else {
             showBanner("mlx-dspark binary not found")
             return
         }
-        guard canSafelySpawnParallelLive else {
-            showBanner("Low RAM headroom — need ≥26 GB free to spawn Inkling-2-Mini")
+        let repo = (modelRepo?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? activeSpawnModelRepo
+        let decision = admissionDecision(for: latestInstances, hw: latestHardware, repo: repo)
+        guard decision.admit else {
+            showBanner("Blocked parallel launch: \(decision.reason ?? "insufficient memory headroom")")
             return
         }
+        let ctxWindow = MemoryAdmission.defaultContextWindow(forRepo: repo, declaredMaxInput: contextWindow)
+        let prefixRungs = repo.lowercased().contains("qwen4") ? "4096" : "2048"
+        let slotBytes = MemoryAdmission.slotBytes(forRepo: repo)
 
-        let usedPorts = Set(latestInstances.map { $0.port })
+        let usedPorts = Set(latestInstances.map(\.port)).union(pendingLaunches.keys)
         var nextPort = 18130
         while usedPorts.contains(nextPort) && nextPort < 18160 {
             nextPort += 1
         }
+        guard nextPort < 18160 else {
+            showBanner("No free parallel port available")
+            return
+        }
+        pendingLaunches[nextPort] = PendingLaunch(
+            repo: repo,
+            slotBytes: slotBytes,
+            contextWindow: ctxWindow,
+            startedAt: CFAbsoluteTimeGetCurrent()
+        )
 
         let logPath = "\(Self.baseDataDir)/server-\(nextPort).log"
         FileManager.default.createFile(atPath: logPath, contents: nil)
@@ -689,12 +832,12 @@ final class MonitorStore {
         proc.executableURL = URL(fileURLWithPath: Self.mlxDsparkBinary)
         proc.arguments = [
             "serve",
-            "--model", Self.defaultModelRepo,
+            "--model", repo,
             "--mode", "dflash",
             "--host", "127.0.0.1",
             "--port", String(nextPort),
-            "--context-window", "65536",
-            "--prefix-cache-rungs", "2048",
+            "--context-window", String(ctxWindow),
+            "--prefix-cache-rungs", prefixRungs,
             "--max-batch", "1",
             "--reasoning-effort", "high"
         ]
@@ -709,15 +852,18 @@ final class MonitorStore {
             proc.standardError = logHandle
         }
 
+        let shortName = repo.components(separatedBy: "/").last ?? repo
         do {
             try proc.run()
             managedPorts.insert(nextPort)
-            showBanner("Spawning parallel Inkling-2-Mini on :\(nextPort)…")
+            selectedSpawnModelRepo = repo
+            showBanner("Spawning parallel \(shortName) on :\(nextPort) (\(ctxWindow / 1024)K ctx)…")
             Task {
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 await self.refreshNow(fullDiscovery: true)
             }
         } catch {
+            pendingLaunches.removeValue(forKey: nextPort)
             showBanner("Failed to spawn :\(nextPort): \(error.localizedDescription)")
         }
     }
@@ -773,12 +919,4 @@ final class MonitorStore {
         }
     }
 
-    private func runDetachedProcess(executable: String, arguments: [String]) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: executable)
-        p.arguments = arguments
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try? p.run()
-    }
 }

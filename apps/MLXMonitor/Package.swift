@@ -32,6 +32,11 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "MLXMonitorRenderTests",
+            dependencies: ["MLXMonitor"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
             name: "MLXMonitorCoreTests",
             dependencies: ["MLXMonitorCore"],
             path: "Tests/MLXMonitorCoreTests",

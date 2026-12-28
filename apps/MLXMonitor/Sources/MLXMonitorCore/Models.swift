@@ -153,11 +153,21 @@ public struct ModelInstanceSnapshot: Identifiable, Equatable, Sendable {
 
     public var state: InstanceState
     public var modelName: String
+    public var targetRepo: String?
     public var mode: String?
     public var drafterName: String?
     public var turboPrecision: String?
+    public var turboFamily: String?
+    public var turboKernel: String?
+    public var turboWidth: Int?
+    public var frspecVocab: Int?
+    public var nativeExt: Bool?
+    public var nativeQsa: Bool?
+    public var fallbackReason: String?
     public var maxDraft: String?
     public var contextWindow: Int
+    public var maxOutputTokens: Int
+    public var slotGiB: Int
     public var reasoningEffort: String?
     public var megaMoe: Bool
     public var qrsg: Bool
@@ -174,6 +184,8 @@ public struct ModelInstanceSnapshot: Identifiable, Equatable, Sendable {
     public var meanDecodeTps: Double
     public var meanAcceptLen: Double
     public var liveAcceptLen: Double
+    public var liveAcceptedProposals: Double
+    public var liveEmittedPerRound: Double
     public var draftAcceptance: Double
     public var totalRequests: Int
     public var totalRounds: Int
@@ -209,11 +221,21 @@ public struct ModelInstanceSnapshot: Identifiable, Equatable, Sendable {
         managedByApp: Bool = false,
         state: InstanceState = .stopped,
         modelName: String = "mlx-dspark",
+        targetRepo: String? = nil,
         mode: String? = nil,
         drafterName: String? = nil,
         turboPrecision: String? = nil,
+        turboFamily: String? = nil,
+        turboKernel: String? = nil,
+        turboWidth: Int? = nil,
+        frspecVocab: Int? = nil,
+        nativeExt: Bool? = nil,
+        nativeQsa: Bool? = nil,
+        fallbackReason: String? = nil,
         maxDraft: String? = nil,
         contextWindow: Int = 0,
+        maxOutputTokens: Int = 0,
+        slotGiB: Int = 24,
         reasoningEffort: String? = nil,
         megaMoe: Bool = false,
         qrsg: Bool = false,
@@ -227,6 +249,8 @@ public struct ModelInstanceSnapshot: Identifiable, Equatable, Sendable {
         meanDecodeTps: Double = 0,
         meanAcceptLen: Double = 0,
         liveAcceptLen: Double = 0,
+        liveAcceptedProposals: Double = 0,
+        liveEmittedPerRound: Double = 0,
         draftAcceptance: Double = 0,
         totalRequests: Int = 0,
         totalRounds: Int = 0,
@@ -255,11 +279,21 @@ public struct ModelInstanceSnapshot: Identifiable, Equatable, Sendable {
         self.managedByApp = managedByApp
         self.state = state
         self.modelName = modelName
+        self.targetRepo = targetRepo
         self.mode = mode
         self.drafterName = drafterName
         self.turboPrecision = turboPrecision
+        self.turboFamily = turboFamily
+        self.turboKernel = turboKernel
+        self.turboWidth = turboWidth
+        self.frspecVocab = frspecVocab
+        self.nativeExt = nativeExt
+        self.nativeQsa = nativeQsa
+        self.fallbackReason = fallbackReason
         self.maxDraft = maxDraft
         self.contextWindow = contextWindow
+        self.maxOutputTokens = maxOutputTokens
+        self.slotGiB = slotGiB
         self.reasoningEffort = reasoningEffort
         self.megaMoe = megaMoe
         self.qrsg = qrsg
@@ -273,6 +307,8 @@ public struct ModelInstanceSnapshot: Identifiable, Equatable, Sendable {
         self.meanDecodeTps = meanDecodeTps
         self.meanAcceptLen = meanAcceptLen
         self.liveAcceptLen = liveAcceptLen
+        self.liveAcceptedProposals = liveAcceptedProposals
+        self.liveEmittedPerRound = liveEmittedPerRound
         self.draftAcceptance = draftAcceptance
         self.totalRequests = totalRequests
         self.totalRounds = totalRounds
@@ -530,12 +566,116 @@ public enum ByteFormatter {
     }
 }
 
+public struct AdmissionDecision: Equatable, Sendable {
+    public let admit: Bool
+    public let reason: String?
+    public let remainingSlots: Int
+    public let requiredFreeBytes: UInt64
+    public let requiredTotalBytes: UInt64
+
+    public init(
+        admit: Bool,
+        reason: String?,
+        remainingSlots: Int,
+        requiredFreeBytes: UInt64,
+        requiredTotalBytes: UInt64
+    ) {
+        self.admit = admit
+        self.reason = reason
+        self.remainingSlots = remainingSlots
+        self.requiredFreeBytes = requiredFreeBytes
+        self.requiredTotalBytes = requiredTotalBytes
+    }
+}
+
+public enum MemoryAdmission {
+    public static let oneGiB: UInt64 = 1_073_741_824
+    public static let hostReserveBytes: UInt64 = 8 * oneGiB
+    public static let qwen4SlotBytes: UInt64 = 48 * oneGiB
+    public static let inklingSlotBytes: UInt64 = 24 * oneGiB
+
+    public static func slotGiB(forRepo repo: String, declaredSlotGiB: Int? = nil) -> Int {
+        if let declaredSlotGiB, declaredSlotGiB > 0 {
+            return declaredSlotGiB
+        }
+        let lower = repo.lowercased()
+        if lower.contains("qwen4") {
+            return 48
+        }
+        if lower.contains("inkling") {
+            return 24
+        }
+        return 24
+    }
+
+    public static func slotBytes(forRepo repo: String, declaredSlotGiB: Int? = nil) -> UInt64 {
+        UInt64(slotGiB(forRepo: repo, declaredSlotGiB: declaredSlotGiB)) * oneGiB
+    }
+
+    public static func defaultContextWindow(forRepo repo: String, declaredMaxInput: Int? = nil) -> Int {
+        if let declaredMaxInput, declaredMaxInput >= 1024 {
+            return declaredMaxInput
+        }
+        if repo.lowercased().contains("qwen4") {
+            return 32768
+        }
+        return 65536
+    }
+
+    public static func evaluate(
+        physicalBytes: UInt64,
+        freeBytes: UInt64,
+        pressure: MemoryPressureLevel,
+        swapGrowthBytes: Int64,
+        activeSlotBytes: UInt64,
+        pendingSlotBytes: UInt64,
+        nextSlotBytes: UInt64,
+        hostReserveBytes: UInt64 = MemoryAdmission.hostReserveBytes,
+        isStale: Bool = false
+    ) -> AdmissionDecision {
+        let reqFree = nextSlotBytes &+ hostReserveBytes
+        let reqTotal = activeSlotBytes &+ pendingSlotBytes &+ nextSlotBytes &+ hostReserveBytes
+        let reason: String?
+        if isStale || physicalBytes == 0 {
+            reason = "stale or unknown memory reading"
+        } else if pressure != .normal {
+            reason = "memory pressure \(pressure.rawValue)"
+        } else if swapGrowthBytes > 0 {
+            reason = "swap growth detected"
+        } else if freeBytes < reqFree {
+            reason = "need \(ByteFormatter.gbCompact(reqFree)) free (have \(ByteFormatter.gbCompact(freeBytes)))"
+        } else if reqTotal > physicalBytes {
+            reason = "exceeds physical RAM (\(ByteFormatter.gbCompact(reqTotal)) > \(ByteFormatter.gbCompact(physicalBytes)))"
+        } else {
+            reason = nil
+        }
+        let admit = (reason == nil)
+        var remaining = 0
+        if admit && nextSlotBytes > 0 {
+            let byFree = freeBytes >= hostReserveBytes ? Int((freeBytes - hostReserveBytes) / nextSlotBytes) : 0
+            let usedReserved = hostReserveBytes &+ activeSlotBytes &+ pendingSlotBytes
+            let byTotal = physicalBytes >= usedReserved ? Int((physicalBytes - usedReserved) / nextSlotBytes) : 0
+            remaining = max(0, min(byFree, byTotal))
+        }
+        return AdmissionDecision(
+            admit: admit,
+            reason: reason,
+            remainingSlots: remaining,
+            requiredFreeBytes: reqFree,
+            requiredTotalBytes: reqTotal
+        )
+    }
+}
+
 public struct ModelCatalogEntry: Identifiable, Equatable, Sendable {
     public var id: String { repo }
     public let repo: String
     public let displayName: String
     public let ramLabel: String
     public let ramGB: Double?
+    public let slotGiB: Int
+    public let maxInputTokens: Int
+    public let maxOutputTokens: Int
     public let fits: Bool
     public let cached: Bool
     public let mode: String
@@ -546,6 +686,9 @@ public struct ModelCatalogEntry: Identifiable, Equatable, Sendable {
         displayName: String,
         ramLabel: String,
         ramGB: Double?,
+        slotGiB: Int = 24,
+        maxInputTokens: Int = 65536,
+        maxOutputTokens: Int = 32768,
         fits: Bool,
         cached: Bool,
         mode: String = "dflash",
@@ -555,6 +698,9 @@ public struct ModelCatalogEntry: Identifiable, Equatable, Sendable {
         self.displayName = displayName
         self.ramLabel = ramLabel
         self.ramGB = ramGB
+        self.slotGiB = slotGiB
+        self.maxInputTokens = maxInputTokens
+        self.maxOutputTokens = maxOutputTokens
         self.fits = fits
         self.cached = cached
         self.mode = mode
@@ -568,15 +714,31 @@ public enum ModelCatalogBuilder {
         public let displayName: String
         public let ramLabel: String
         public let ramGB: Double
+        public let slotGiB: Int?
+        public let maxInputTokens: Int
+        public let maxOutputTokens: Int
         public let mode: String
     }
 
     public static let curated: [CuratedPreset] = [
         CuratedPreset(
+            repo: "orcarouter/Qwen4-35B-A3B-abliterated-MLX",
+            displayName: "Qwen4-35B-A3B (Turbo M3-OFF)",
+            ramLabel: "~46 GB",
+            ramGB: 46.0,
+            slotGiB: 48,
+            maxInputTokens: 32768,
+            maxOutputTokens: 4096,
+            mode: "dflash"
+        ),
+        CuratedPreset(
             repo: "thinkingmachines/Inkling-2-Mini",
             displayName: "Inkling-2-Mini",
             ramLabel: "~21 GB",
             ramGB: 21.5,
+            slotGiB: 24,
+            maxInputTokens: 65536,
+            maxOutputTokens: 32768,
             mode: "dflash"
         ),
         CuratedPreset(
@@ -584,6 +746,9 @@ public enum ModelCatalogBuilder {
             displayName: "Inkling-2-Mini-Uncensored",
             ramLabel: "~21 GB",
             ramGB: 21.5,
+            slotGiB: 24,
+            maxInputTokens: 65536,
+            maxOutputTokens: 32768,
             mode: "dflash"
         ),
         CuratedPreset(
@@ -591,6 +756,9 @@ public enum ModelCatalogBuilder {
             displayName: "Qwen3-14B-8bit",
             ramLabel: "~15 GB",
             ramGB: 15.0,
+            slotGiB: nil,
+            maxInputTokens: 65536,
+            maxOutputTokens: 32768,
             mode: "dflash"
         ),
         CuratedPreset(
@@ -598,6 +766,9 @@ public enum ModelCatalogBuilder {
             displayName: "Qwen3-8B-8bit",
             ramLabel: "~9 GB",
             ramGB: 9.0,
+            slotGiB: nil,
+            maxInputTokens: 65536,
+            maxOutputTokens: 32768,
             mode: "dflash"
         ),
         CuratedPreset(
@@ -605,6 +776,9 @@ public enum ModelCatalogBuilder {
             displayName: "Qwen3.8-27B-4bit",
             ramLabel: "~16 GB",
             ramGB: 16.0,
+            slotGiB: nil,
+            maxInputTokens: 65536,
+            maxOutputTokens: 32768,
             mode: "dflash"
         ),
     ]
@@ -634,7 +808,16 @@ public enum ModelCatalogBuilder {
             let reg = registryByRepo[key]
             let isCached = (reg?.target_installed == true) || installedSet.contains(key)
             let ramGB = reg?.ram_gb ?? preset.ramGB
-            let fits = reg?.fits ?? (totalRamGB <= 0 || totalRamGB >= ramGB + 4.0)
+            let declaredSlot = reg?.slot_gib ?? preset.slotGiB
+            let slotGiB = declaredSlot ?? Int(ceil(ramGB))
+            let maxIn = reg?.max_input_tokens ?? preset.maxInputTokens
+            let maxOut = reg?.max_output_tokens ?? preset.maxOutputTokens
+            let fits: Bool = {
+                if let f = reg?.fits { return f }
+                if totalRamGB <= 0 { return true }
+                if let s = declaredSlot { return totalRamGB >= Double(s + 8) }
+                return ramGB <= totalRamGB * 0.8
+            }()
             let shortName = preset.repo.components(separatedBy: "/").last?.lowercased() ?? key
             let isLoaded = !loadedLower.isEmpty && (loadedLower == key || loadedLower == shortName)
             entries.append(
@@ -643,6 +826,9 @@ public enum ModelCatalogBuilder {
                     displayName: preset.displayName,
                     ramLabel: reg?.ram ?? preset.ramLabel,
                     ramGB: ramGB,
+                    slotGiB: slotGiB,
+                    maxInputTokens: maxIn,
+                    maxOutputTokens: maxOut,
                     fits: fits,
                     cached: isCached,
                     mode: reg?.mode ?? preset.mode,
@@ -662,13 +848,19 @@ public enum ModelCatalogBuilder {
             guard isCached || isLoaded else { continue }
             seen.insert(key)
             let ramGB = reg.ram_gb
-            let fits = reg.fits ?? (totalRamGB <= 0 || ramGB.map { totalRamGB >= $0 + 4.0 } ?? true)
+            let slotGiB = MemoryAdmission.slotGiB(forRepo: repo, declaredSlotGiB: reg.slot_gib)
+            let maxIn = MemoryAdmission.defaultContextWindow(forRepo: repo, declaredMaxInput: reg.max_input_tokens)
+            let maxOut = reg.max_output_tokens ?? 32768
+            let fits = reg.fits ?? (totalRamGB <= 0 || totalRamGB >= Double(slotGiB + 8))
             entries.append(
                 ModelCatalogEntry(
                     repo: repo,
                     displayName: shortName,
                     ramLabel: reg.ram ?? (ramGB.map { String(format: "~%.0f GB", $0) } ?? "MLX"),
                     ramGB: ramGB,
+                    slotGiB: slotGiB,
+                    maxInputTokens: maxIn,
+                    maxOutputTokens: maxOut,
                     fits: fits,
                     cached: isCached,
                     mode: reg.mode ?? "dflash",

@@ -132,6 +132,9 @@ if [[ -z "$MODEL" ]]; then
       echo "  [2] OpenUncensored/Inkling-2-Mini-Uncensored  (~21 GB · Abliterated · Turbo v3 + DFlash 2)"
       echo "  [3] mlx-community/Qwen3-14B-8bit              (~15 GB · DFlash 2)"
       echo "  [4] mlx-community/Qwen3-8B-8bit               (~9 GB  · DFlash 2)"
+      if [[ "$MEM_GB" -ge 64 ]]; then
+        echo "  [5] orcarouter/Qwen4-35B-A3B-abliterated-MLX  (~46 GB · 48 GiB slot · M3-OFF Turbo + DFlash 2)"
+      fi
     else
       echo "  NOTE: Inkling-2-Mini needs ~21 GB active RAM (recommended on 32 GB+ Macs)."
       echo "  [1] mlx-community/Qwen3-8B-8bit               (~9 GB  · DFlash 2 · Recommended for ${MEM_GB} GB)"
@@ -139,7 +142,11 @@ if [[ -z "$MODEL" ]]; then
       echo "  [3] thinkingmachines/Inkling-2-Mini           (~21 GB · May swap on ${MEM_GB} GB)"
       echo "  [4] OpenUncensored/Inkling-2-Mini-Uncensored  (~21 GB · May swap on ${MEM_GB} GB)"
     fi
-    printf "Choice [1-4, or paste any HF org/repo] (default 1): " > /dev/tty
+    if [[ "$MEM_GB" -ge 64 ]]; then
+      printf "Choice [1-5, or paste any HF org/repo] (default 1): " > /dev/tty
+    else
+      printf "Choice [1-4, or paste any HF org/repo] (default 1): " > /dev/tty
+    fi
     IFS= read -r CHOICE < /dev/tty || CHOICE=""
     CHOICE="$(echo "$CHOICE" | xargs)"
     if [[ "$MEM_GB" -ge 32 ]]; then
@@ -148,6 +155,13 @@ if [[ -z "$MODEL" ]]; then
         "2") MODEL="OpenUncensored/Inkling-2-Mini-Uncensored" ;;
         "3") MODEL="mlx-community/Qwen3-14B-8bit" ;;
         "4") MODEL="mlx-community/Qwen3-8B-8bit" ;;
+        "5")
+          if [[ "$MEM_GB" -ge 64 ]]; then
+            MODEL="orcarouter/Qwen4-35B-A3B-abliterated-MLX"
+          else
+            MODEL="$DEFAULT_MODEL"
+          fi
+          ;;
         */*) MODEL="$CHOICE" ;;
         *) MODEL="$DEFAULT_MODEL" ;;
       esac
@@ -186,6 +200,6 @@ printf '  • Claude Code : model=%q; ANTHROPIC_BASE_URL=http://127.0.0.1:18128 
 echo "  • OpenAI API  : http://127.0.0.1:18128/v1  (model: $MODEL_ID)"
 echo "  • Re-verify   : mlx-dspark-doctor"
 if [[ "$MACOS_MAJOR" -ge 26 && "$NO_UI" -eq 0 ]]; then
-  echo "  • Menu bar UI : Click the MLX readout in your macOS menu bar to verify, copy snippets, or switch models."
+  echo "  • Menu bar UI : Open /Applications/MLXMonitor.app. Click the MLX readout in your macOS menu bar to verify, copy snippets, or switch models."
 fi
 echo ""

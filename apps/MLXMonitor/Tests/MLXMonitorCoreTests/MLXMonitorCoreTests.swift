@@ -254,4 +254,126 @@ final class MLXMonitorCoreTests: XCTestCase {
         XCTAssertEqual(inkling16?.fits, false)
         XCTAssertEqual(qwen8?.fits, true)
     }
+
+    func testQwen4HealthDecodingAndMemoryAdmission() throws {
+        let q4HealthJson = """
+        {
+          "status": "ok",
+          "model": "Qwen4-35B-A3B-abliterated-MLX",
+          "target": "orcarouter/Qwen4-35B-A3B-abliterated-MLX",
+          "mode": "dflash",
+          "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+          "max_draft": "5",
+          "context_window": 32768,
+          "max_input_tokens": 32768,
+          "max_output_tokens": 4096,
+          "slot_gib": 48,
+          "fallback_reason": null,
+          "turbo": {
+            "enabled": true,
+            "family": "qwen4_moe",
+            "kernel": "qwen4_turbo_m3_off",
+            "width": 6,
+            "frspec_v": 65536,
+            "native_ext": true,
+            "native_qsa": false
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(HealthResponse.self, from: Data(q4HealthJson.utf8))
+        XCTAssertEqual(decoded.slot_gib, 48)
+        XCTAssertEqual(decoded.max_input_tokens, 32768)
+        XCTAssertEqual(decoded.max_output_tokens, 4096)
+        XCTAssertEqual(decoded.turbo?.family, "qwen4_moe")
+        XCTAssertEqual(decoded.turbo?.native_qsa, false)
+        XCTAssertEqual(decoded.turbo?.frspec_v, 65536)
+
+        let gib = MemoryAdmission.oneGiB
+        let q4 = MemoryAdmission.qwen4SlotBytes
+        let ink = MemoryAdmission.inklingSlotBytes
+
+        // Single Qwen4 fits 64 GiB (48 + 8 = 56)
+        XCTAssertTrue(MemoryAdmission.evaluate(
+            physicalBytes: 64 * gib, freeBytes: 60 * gib, pressure: .normal,
+            swapGrowthBytes: 0, activeSlotBytes: 0, pendingSlotBytes: 0, nextSlotBytes: q4
+        ).admit)
+
+        // Mixed Qwen4 + Inkling denied on 64 GiB
+        XCTAssertFalse(MemoryAdmission.evaluate(
+            physicalBytes: 64 * gib, freeBytes: 60 * gib, pressure: .normal,
+            swapGrowthBytes: 0, activeSlotBytes: q4, pendingSlotBytes: 0, nextSlotBytes: ink
+        ).admit)
+
+        // Double Qwen4 allowed on 128 GiB (48 + 48 + 8 = 104)
+        XCTAssertTrue(MemoryAdmission.evaluate(
+            physicalBytes: 128 * gib, freeBytes: 70 * gib, pressure: .normal,
+            swapGrowthBytes: 0, activeSlotBytes: q4, pendingSlotBytes: 0, nextSlotBytes: q4
+        ).admit)
+
+        // Pending launch blocks third slot
+        XCTAssertFalse(MemoryAdmission.evaluate(
+            physicalBytes: 128 * gib, freeBytes: 70 * gib, pressure: .normal,
+            swapGrowthBytes: 0, activeSlotBytes: q4, pendingSlotBytes: q4, nextSlotBytes: q4
+        ).admit)
+
+        // Pressure, swap growth, and stale readings block
+        XCTAssertFalse(MemoryAdmission.evaluate(
+            physicalBytes: 128 * gib, freeBytes: 100 * gib, pressure: .warn,
+            swapGrowthBytes: 0, activeSlotBytes: 0, pendingSlotBytes: 0, nextSlotBytes: q4
+        ).admit)
+        XCTAssertFalse(MemoryAdmission.evaluate(
+            physicalBytes: 128 * gib, freeBytes: 100 * gib, pressure: .normal,
+            swapGrowthBytes: 4096, activeSlotBytes: 0, pendingSlotBytes: 0, nextSlotBytes: q4
+        ).admit)
+        XCTAssertFalse(MemoryAdmission.evaluate(
+            physicalBytes: 128 * gib, freeBytes: 100 * gib, pressure: .normal,
+            swapGrowthBytes: 0, activeSlotBytes: 0, pendingSlotBytes: 0, nextSlotBytes: q4, isStale: true
+        ).admit)
+    }
+}
+
+final class ServiceManagerTests: XCTestCase {
+    private let directory = URL(fileURLWithPath: "/Users/example/Library/LaunchAgents")
+
+    func testStartStopAndRestartLoadedJobs() throws {
+        for service in LocalService.allCases {
+            let job = "gui/504/" + service.label
+            for (action, expected) in [(ServiceAction.start, ["kickstart", job]),
+                                      (.stop, ["bootout", job]), (.restart, ["kickstart", "-k", job])] {
+                let called = expectation(description: action.rawValue)
+                let manager = ServiceManager(domain: "gui/504", directory: directory) { args in
+                    if args == ["print", job] { return "loaded" }
+                    XCTAssertEqual(args, expected)
+                    called.fulfill()
+                    return ""
+                }
+                try manager.perform(action, on: service)
+                wait(for: [called], timeout: 1)
+            }
+        }
+    }
+
+    func testStartAfterBootoutBootstrapsOnce() throws {
+        let called = expectation(description: "bootstrap")
+        let manager = ServiceManager(domain: "gui/504", directory: directory) { args in
+            if args.first == "print" { throw CocoaError(.fileNoSuchFile) }
+            XCTAssertEqual(args, ["bootstrap", "gui/504",
+                "/Users/example/Library/LaunchAgents/local.inkling-mlx.router.plist"])
+            called.fulfill()
+            return ""
+        }
+        try manager.perform(.stop, on: .router)
+        try manager.perform(.start, on: .router)
+        wait(for: [called], timeout: 1)
+    }
+
+    func testLoginToggleAffectsOnlyMonitor() throws {
+        let manager = ServiceManager(domain: "gui/504", directory: directory) { args in
+            if args.first == "print-disabled" { return "\"local.inkling-mlx.monitor\" => disabled" }
+            XCTAssertEqual(args, ["enable", "gui/504/local.inkling-mlx.monitor"])
+            return ""
+        }
+        XCTAssertFalse(try manager.loginEnabled())
+        try manager.setLogin(true)
+    }
 }

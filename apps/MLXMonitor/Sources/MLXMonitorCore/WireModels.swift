@@ -30,12 +30,18 @@ public struct WarningItem: Decodable, Sendable {
 
 public struct TurboInfo: Decodable, Sendable {
     public let enabled: Bool?
+    public let family: String?
+    public let kernel: String?
     public let precision: String?
+    public let width: Int?
     public let mega_moe: Bool?
     public let mega_moe_v3: Bool?
     public let qrsg: Bool?
     public let frspec_v: Int?
+    public let native_ext: Bool?
+    public let native_qsa: Bool?
     public let drafter_turbo: Bool?
+    public let fallback_reason: String?
 }
 
 public struct CpuSplitInfo: Decodable, Sendable {
@@ -64,10 +70,15 @@ public struct HealthResponse: Decodable, Sendable {
     public let status: String?
     public let pid: Int32?
     public let model: String?
+    public let target: String?
     public let mode: String?
     public let drafter: String?
     public let max_draft: StringOrNumber?
     public let context_window: Int?
+    public let max_input_tokens: Int?
+    public let max_output_tokens: Int?
+    public let slot_gib: Int?
+    public let fallback_reason: String?
     public let reasoning_effort: String?
     public let turbo: TurboInfo?
     public let cpu_split: CpuSplitInfo?
@@ -129,6 +140,7 @@ public struct RouterBackendInfo: Decodable, Sendable {
 }
 
 public struct RouterHealthResponse: Decodable, Sendable {
+    public let ready_backends: Int?
     public let fan_control: RouterCoolingInfo
     public let backends: [RouterBackendInfo]?
 }
@@ -143,6 +155,10 @@ public struct AdminRegistryModel: Decodable, Sendable {
     public let mode: String?
     public let ram: String?
     public let ram_gb: Double?
+    public let slot_gib: Int?
+    public let max_input_tokens: Int?
+    public let max_output_tokens: Int?
+    public let blocked: String?
     public let fits: Bool?
     public let target_installed: Bool?
     public let drafter_installed: Bool?

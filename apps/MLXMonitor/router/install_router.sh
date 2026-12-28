@@ -62,7 +62,6 @@ if launchctl print "gui/$UID_NUM/local.inkling-mlx.router" >/dev/null 2>&1; then
 fi
 
 launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
-launchctl kickstart -k "gui/$UID_NUM/local.inkling-mlx.router"
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   if curl -fsS http://127.0.0.1:18128/health >/dev/null 2>&1; then

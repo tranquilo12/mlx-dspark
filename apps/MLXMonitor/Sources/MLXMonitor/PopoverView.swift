@@ -117,7 +117,7 @@ struct PopoverView: View {
         let freeSlots = store.estimatedParallelSlotsRemaining
 
         return HStack(spacing: 6) {
-            Text("MLX Spark")
+            Text("MLXMonitor")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(HudInk.primary(colorScheme))
 
@@ -148,8 +148,8 @@ struct PopoverView: View {
                 systemName: "plus",
                 isDisabled: !store.canSafelySpawnParallel,
                 help: store.canSafelySpawnParallel
-                    ? "Spawn a parallel Inkling-2-Mini server on the next free port (:18130+)"
-                    : "Needs at least 26 GB free RAM and normal memory pressure"
+                    ? "Spawn a parallel \(store.activeSpawnModelRepo.components(separatedBy: "/").last ?? store.activeSpawnModelRepo) server on the next free port (:18130+)"
+                    : "Blocked: \(store.parallelAdmissionDecision.reason ?? "insufficient memory headroom")"
             ) {
                 store.spawnParallelInstance()
             }
@@ -174,7 +174,8 @@ struct PopoverView: View {
                         outlined: inst.state == .stopped || inst.state == .noModel
                     )
 
-                    Text(inst.modelName)
+                    Text(inst.modelName == "Qwen4-35B-A3B-abliterated-MLX" ? "Qwen4-35B-A3B" : inst.modelName)
+                        .help(inst.modelName)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(HudInk.primary(colorScheme))
                         .lineLimit(1)
@@ -227,8 +228,8 @@ struct PopoverView: View {
                         systemName: "plus",
                         isDisabled: !store.canSafelySpawnParallel,
                         help: store.canSafelySpawnParallel
-                            ? "Spawn a parallel Inkling-2-Mini server on the next free port (:18130+)"
-                            : "Needs at least 26 GB free RAM and normal memory pressure"
+                            ? "Spawn a parallel \(store.activeSpawnModelRepo.components(separatedBy: "/").last ?? store.activeSpawnModelRepo) server on the next free port (:18130+)"
+                            : "Blocked: \(store.parallelAdmissionDecision.reason ?? "insufficient memory headroom")"
                     ) {
                         store.spawnParallelInstance()
                     }
@@ -282,7 +283,8 @@ struct PopoverView: View {
                         outlined: inst.state == .stopped || inst.state == .noModel
                     )
 
-                    Text(inst.modelName)
+                    Text(inst.modelName == "Qwen4-35B-A3B-abliterated-MLX" ? "Qwen4-35B-A3B" : inst.modelName)
+                        .help(inst.modelName)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(HudInk.primary(colorScheme))
                         .lineLimit(1)
@@ -433,13 +435,14 @@ struct PopoverView: View {
                 )
                 .frame(height: traceHeight)
 
-                if showDraftPips, let maxD = inst.maxDraft.flatMap(Int.init), maxD > 1, inst.liveAcceptLen > 0.1 {
+                if showDraftPips, let maxD = inst.maxDraft.flatMap(Int.init), maxD > 1,
+                   (inst.liveAcceptedProposals > 0.05 || inst.liveEmittedPerRound > 0.1) {
                     HStack(spacing: 7) {
                         Text("DRAFT")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(HudInk.muted(colorScheme))
-                        SpecDraftPips(maxSlots: maxD, acceptedAvg: inst.liveAcceptLen)
-                        Text(String(format: "%.1f / %d", inst.liveAcceptLen, maxD))
+                        SpecDraftPips(maxSlots: maxD, acceptedAvg: inst.liveAcceptedProposals)
+                        Text(String(format: "%.1f/%d · %.2f tok/rd", inst.liveAcceptedProposals, maxD, inst.liveEmittedPerRound))
                             .font(.system(size: 11, weight: .medium, design: .monospaced).monospacedDigit())
                             .foregroundStyle(HudInk.secondary(colorScheme))
                     }
@@ -651,19 +654,34 @@ struct PopoverView: View {
 
         let contextText: String = {
             var parts: [String] = []
-            if let ctx = inst.contextWindowShort { parts.append(ctx) }
-            if let re = inst.reasoningEffort { parts.append("reason \(re)") }
+            if let ctx = inst.contextWindowShort {
+                parts.append(inst.maxOutputTokens > 0
+                    ? "\(ctx.replacingOccurrences(of: " ctx", with: "")) in · \(ByteFormatter.tokensCompact(inst.maxOutputTokens)) out"
+                    : ctx)
+            }
+
             return parts.isEmpty ? "—" : parts.joined(separator: " · ")
         }()
 
         let kernelText: String = {
-            var tags: [String] = []
-            if inst.megaMoe { tags.append("Mega-MoE") }
-            if inst.qrsg { tags.append("QRSG") }
-            if let spd = inst.cpuSplitSpeedup, spd > 1.01, tags.count < 2 {
-                tags.append(String(format: "CPU +%.1f%%", (spd - 1.0) * 100))
+            if let fbr = inst.fallbackReason, !fbr.isEmpty {
+                return "Fallback: \(fbr)"
             }
-            if tags.isEmpty, let prec = inst.turboPrecision { tags.append(prec) }
+            var tags: [String] = []
+            if inst.turboFamily == "qwen4_moe" {
+                tags.append(inst.nativeQsa == true ? "QSA ON" : "M3-OFF Turbo")
+                if let w = inst.turboWidth { tags.append("w=\(w)") }
+                if let fr = inst.frspecVocab, fr > 0 {
+                    tags.append("FR \(ByteFormatter.tokensCompact(fr))")
+                }
+            } else {
+                if inst.megaMoe { tags.append("Mega-MoE") }
+                if inst.qrsg { tags.append("QRSG") }
+                if let spd = inst.cpuSplitSpeedup, spd > 1.01, tags.count < 2 {
+                    tags.append(String(format: "CPU +%.1f%%", (spd - 1.0) * 100))
+                }
+                if tags.isEmpty, let prec = inst.turboPrecision { tags.append(prec) }
+            }
             return tags.isEmpty ? "Standard" : tags.joined(separator: " · ")
         }()
 
@@ -683,9 +701,9 @@ struct PopoverView: View {
             spacing: 8
         ) {
             kvItem("DRAFTER", drafterText)
-            kvItem("CONTEXT", contextText)
+            kvItem("CONTEXT", contextText).help("Reasoning effort: \(inst.reasoningEffort ?? "default")")
             kvItem("KERNELS", kernelText)
-            kvItem("PEAK / CACHE", peakCacheText)
+            kvItem("PEAK / KV PREFIX", peakCacheText)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -699,7 +717,8 @@ struct PopoverView: View {
             Text(value)
                 .font(.system(size: 12, design: .monospaced).monospacedDigit())
                 .foregroundStyle(HudInk.primary(colorScheme))
-                .lineLimit(1)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -810,7 +829,7 @@ struct PopoverView: View {
                             .foregroundStyle(HudInk.muted(colorScheme))
                     }
                 }
-                .help("MLX Spark requests 60% fan speed when two or more model instances are ready.")
+                .help("MLXMonitor requests 60% fan speed when two or more model instances are ready.")
 
                 // Unified Memory Section
                 VStack(alignment: .leading, spacing: 5.5) {
@@ -911,10 +930,38 @@ struct PopoverView: View {
             HairlineDivider()
 
             // Footer Bar inside Tile 2
+            serviceBar
+            HairlineDivider()
             footerBar
         }
         .hudTileSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .animation(HudMotion.tabSwitch, value: store.displayDensity)
+    }
+
+    private var serviceBar: some View {
+        VStack(spacing: 6) {
+            ForEach(LocalService.allCases, id: \.self) { service in
+                HStack(spacing: 10) {
+                    Text(service.rawValue).fontWeight(.medium)
+                    if service == .router {
+                        Text(store.readySlots.map { "\($0) ready" } ?? "Offline")
+                            .foregroundStyle(HudInk.secondary(colorScheme))
+                            .monospacedDigit()
+                    }
+                    Spacer(minLength: 2)
+                    ForEach(ServiceAction.allCases, id: \.self) { action in
+                        Button(action.rawValue) { store.control(action, service) }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(HudInk.primary(colorScheme))
+                            .accessibilityLabel("\(action.rawValue) \(service.rawValue)")
+                            .disabled(store.changingService)
+                    }
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 
     private var footerBar: some View {
@@ -941,16 +988,26 @@ struct PopoverView: View {
                 }
             }
 
-            FooterTextButton(
-                title: "Restart",
-                help: "Restart primary local.inkling-mlx LaunchAgent (:18129)"
-            ) {
-                store.restartPrimary()
+            Menu {
+                Toggle("Launch at Login", isOn: Binding(get: { store.loginEnabled }, set: store.setLogin))
+                Divider()
+                Button("Open Server Log") { store.openLog(path: MonitorStore.baseDataDir + "/server.log") }
+                Button("Open Router Log") { store.openLog(path: MonitorStore.baseDataDir + "/router.log") }
+                Button("Open Monitor Log") { store.openLog(path: MonitorStore.baseDataDir + "/monitor.log") }
+                Button("Router Status") {
+                    if let url = URL(string: "http://127.0.0.1:18128/health") { NSWorkspace.shared.open(url) }
+                }
+                Button(store.runningDoctor ? "Doctor in progress…" : "Run Doctor") { store.runDoctor() }
+                    .disabled(store.runningDoctor)
+            } label: {
+                Label("Settings", systemImage: "gearshape")
             }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
 
             FooterTextButton(
                 title: "Quit",
-                help: "Quit MLX Spark"
+                help: "Quit MLXMonitor"
             ) {
                 NSApp.terminate(nil)
             }
@@ -1009,14 +1066,24 @@ struct PopoverView: View {
             let streams = max(1, max(inst.activeRequests, inst.activeStreamIds))
             var parts = ["\(streams) stream\(streams == 1 ? "" : "s")"]
             if let m = inst.mode { parts.insert(m, at: 0) }
-            if inst.liveAcceptLen > 0.1 {
-                parts.append(String(format: "%.1f tok/rd", inst.liveAcceptLen))
+            if inst.liveEmittedPerRound > 0.1 {
+                parts.append(String(format: "%.2f tok/rd", inst.liveEmittedPerRound))
+            }
+            if let fbr = inst.fallbackReason, !fbr.isEmpty {
+                parts.append("fallback")
             }
             return parts.joined(separator: " · ")
         }
         var parts: [String] = []
         if let m = inst.mode { parts.append(m) }
-        if let p = inst.turboPrecision { parts.append(p) }
+        if inst.turboFamily == "qwen4_moe" {
+            parts.append(inst.nativeQsa == true ? "QSA" : "M3-OFF")
+        } else if let p = inst.turboPrecision {
+            parts.append(p)
+        }
+        if let fbr = inst.fallbackReason, !fbr.isEmpty {
+            parts.append("fallback")
+        }
         if inst.effectiveMemoryBytes > 0 {
             parts.append(ByteFormatter.gbTenth(inst.effectiveMemoryBytes))
         }

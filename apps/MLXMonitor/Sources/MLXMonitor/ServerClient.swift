@@ -121,18 +121,36 @@ final class ServerClient {
         let statusStr = health.status ?? "unknown"
         if let pidVal = health.pid { snap.pid = pidVal }
         if let m = health.model, !m.isEmpty { snap.modelName = m }
+        if let t = health.target, !t.isEmpty { snap.targetRepo = t }
         if let mode = health.mode, !mode.isEmpty { snap.mode = mode }
         if let drafter = health.drafter, !drafter.isEmpty {
             snap.drafterName = drafter.components(separatedBy: "/").last ?? drafter
         }
         if let md = health.max_draft { snap.maxDraft = md.stringValue }
-        if let ctx = health.context_window { snap.contextWindow = max(0, ctx) }
+        if let ctx = health.max_input_tokens ?? health.context_window { snap.contextWindow = max(0, ctx) }
+        if let mo = health.max_output_tokens { snap.maxOutputTokens = max(0, mo) }
+        snap.slotGiB = MemoryAdmission.slotGiB(
+            forRepo: health.target ?? snap.modelName,
+            declaredSlotGiB: health.slot_gib
+        )
         if let re = health.reasoning_effort, !re.isEmpty { snap.reasoningEffort = re }
-        if let turbo = health.turbo, turbo.enabled == true {
-            if let prec = turbo.precision { snap.turboPrecision = prec }
-            snap.megaMoe = turbo.mega_moe ?? false
-            snap.qrsg = turbo.qrsg ?? false
-            snap.drafterTurbo = turbo.drafter_turbo ?? false
+        if let fbr = health.fallback_reason, !fbr.isEmpty { snap.fallbackReason = fbr }
+        if let turbo = health.turbo {
+            snap.turboFamily = turbo.family
+            snap.turboKernel = turbo.kernel
+            snap.turboWidth = turbo.width
+            snap.frspecVocab = turbo.frspec_v
+            snap.nativeExt = turbo.native_ext
+            snap.nativeQsa = turbo.native_qsa
+            if let fbr = turbo.fallback_reason, !fbr.isEmpty {
+                snap.fallbackReason = fbr
+            }
+            if turbo.enabled == true {
+                if let prec = turbo.precision { snap.turboPrecision = prec }
+                snap.megaMoe = turbo.mega_moe ?? false
+                snap.qrsg = turbo.qrsg ?? false
+                snap.drafterTurbo = turbo.drafter_turbo ?? false
+            }
         }
         if let speedups = health.cpu_split?.speedup, let best = speedups.values.max(), best > 1.0 {
             snap.cpuSplitSpeedup = best
@@ -230,7 +248,9 @@ final class ServerClient {
         let live = computeLiveMetrics()
         snap.liveTps = live.tps
         snap.lastTps = lastNonZeroTps
-        snap.liveAcceptLen = live.acceptLen > 0 ? live.acceptLen : snap.meanAcceptLen
+        snap.liveAcceptedProposals = live.acceptedProposals
+        snap.liveEmittedPerRound = live.emittedPerRound > 0 ? live.emittedPerRound : snap.meanAcceptLen
+        snap.liveAcceptLen = snap.liveEmittedPerRound
         snap.activeStreamIds = live.activeStreams
         snap.prefillProgress = prefillProgress
 
@@ -375,24 +395,24 @@ final class ServerClient {
         return AdminVerifyResult(ok: true, summary: summary, decodeTps: tps, ttftMs: ttftMs, tokens: tokens)
     }
 
-    static func fetchRouterFanStatus() async -> (status: String, detail: String) {
+    static func fetchRouterFanStatus() async -> (status: String, detail: String, readySlots: Int?) {
         guard let url = URL(string: "http://127.0.0.1:18128/health") else {
-            return ("Router status unavailable", "")
+            return ("Router status unavailable", "", nil)
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 1.5
         do {
             let (data, response) = try await httpSession.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return ("Router status unavailable", "")
+                return ("Router status unavailable", "", nil)
             }
             let decoded = try JSONDecoder().decode(RouterHealthResponse.self, from: data)
             let cooling = decoded.fan_control
             let detail = cooling.rpm.map { $0.map(String.init).joined(separator: " / ") + " RPM" }
                 ?? cooling.detail ?? ""
-            return (cooling.label, detail)
+            return (cooling.label, detail, decoded.ready_backends)
         } catch {
-            return ("Router status unavailable", "")
+            return ("Router status unavailable", "", nil)
         }
     }
 
@@ -533,26 +553,28 @@ final class ServerClient {
         recentRounds.removeAll { $0.timestamp < cutoff }
     }
 
-    private func computeLiveMetrics() -> (tps: Double, acceptLen: Double, activeStreams: Int) {
+    private func computeLiveMetrics() -> (tps: Double, acceptedProposals: Double, emittedPerRound: Double, activeStreams: Int) {
         let now = CFAbsoluteTimeGetCurrent()
         pruneRounds(now: now)
         guard !recentRounds.isEmpty, (now - lastRoundTime) <= 2.2 else {
-            return (0, 0, 0)
+            return (0, 0, 0, 0)
         }
 
         let decodeRounds = recentRounds.filter { $0.roundIndex > 0 && $0.ms > 0 }
         let usable = decodeRounds.isEmpty ? recentRounds.filter { $0.ms > 0 } : decodeRounds
         let totalCommitted = usable.reduce(0) { $0 + $1.committed }
+        let totalAccepted = usable.reduce(0) { $0 + $1.accepted }
         let totalMs = usable.reduce(0.0) { $0 + $1.ms }
         let tps = totalMs > 0 ? (Double(totalCommitted) / (totalMs / 1000.0)) : 0
 
-        let accept = usable.isEmpty ? 0 : (Double(totalCommitted) / Double(usable.count))
+        let acceptedAvg = usable.isEmpty ? 0 : (Double(totalAccepted) / Double(usable.count))
+        let emittedAvg = usable.isEmpty ? 0 : (Double(totalCommitted) / Double(usable.count))
         let streams = Set(recentRounds.map { $0.reqId }).count
 
         if tps > 0.5 {
             lastNonZeroTps = tps
         }
-        return (tps, accept, streams)
+        return (tps, acceptedAvg, emittedAvg, streams)
     }
 
     // MARK: - Shared HTTP Helpers
