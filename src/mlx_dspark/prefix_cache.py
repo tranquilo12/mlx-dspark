@@ -83,6 +83,9 @@ def _lcp(a: list[int], b: list[int]) -> int:
 
 def _trim_target(cache, to_len: int) -> None:
     for c in cache:
+        if hasattr(c, "caches"):
+            _trim_target(c.caches, to_len)
+            continue
         off = getattr(c, "offset", None)
         if off is None or not hasattr(c, "trim"):
             continue
@@ -266,7 +269,7 @@ class PrefixCache:
     def __init__(self, make_cache, make_ctx=None, *, min_reuse: int = 16,
                  l2_dir: str | None = None, max_ram_bytes: int = 0, slots: int = 2,
                  checkpoint: bool = False, max_rungs: int = 8, warn_keep_rungs: int = 2,
-                 min_slot_tokens: int = 1024):
+                 min_slot_tokens: int = 1024, fingerprint: str | None = None):
         self.make_cache = make_cache          # () -> list[target layer cache]
         self.make_ctx = make_ctx              # () -> list[CtxCache] | None (None for baseline)
         self.min_reuse = max(1, min_reuse)
@@ -278,6 +281,7 @@ class PrefixCache:
         #                                       to ~100s of MB per rung on big hybrids)
         self.warn_keep_rungs = max(0, warn_keep_rungs)   # deepest rungs a WARN shed keeps
         self.min_slot_tokens = max(0, min_slot_tokens)   # see _short_prompt_would_evict_long
+        self.fingerprint = fingerprint
         self.hits = 0
         self.partial_hits = 0                 # subset of hits that restored at a rung
         self.reused_tokens = 0
@@ -457,6 +461,14 @@ class PrefixCache:
         self._anchor = 0
         self._clear_spill_files()
 
+    def invalidate_if_mismatch(self, fingerprint: str | None) -> bool:
+        """Reset all cached slots when model/tokenizer/template/drafter fingerprint changes."""
+        if fingerprint == self.fingerprint:
+            return False
+        self.reset()
+        self.fingerprint = fingerprint
+        return True
+
     def release(self) -> None:
         """Reset AND drop the cache factories, so this object can no longer reach the model.
 
@@ -516,6 +528,7 @@ class PrefixCache:
         newest = self._slots[0] if self._slots else None
         return {"enabled": True,
                 "mode": "checkpoint" if self.checkpoint_mode else "trim",
+                "fingerprint": self.fingerprint,
                 "cached_tokens": len(newest.tokens) if newest else 0,
                 "slots": [{"tokens": len(s.tokens), "spilled": s.spilled,
                            "kind": "checkpoint" if s.snapshot is not None else "trim",

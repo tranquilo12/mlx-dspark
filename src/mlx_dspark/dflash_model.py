@@ -723,6 +723,10 @@ class DFlashDraftModel(nn.Module):
             inner = target_model
         elif hasattr(target_model, "model") and hasattr(target_model.model, "embed_tokens"):
             inner = target_model.model
+        elif (hasattr(target_model, "model") and
+              hasattr(target_model.model, "language_model") and
+              hasattr(target_model.model.language_model, "embed_tokens")):
+            inner = target_model.model.language_model
         elif (hasattr(target_model, "language_model") and
               hasattr(target_model.language_model, "model") and
               hasattr(target_model.language_model.model, "embed_tokens")):

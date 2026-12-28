@@ -52,6 +52,18 @@ def test_the_server_says_so_when_max_batch_cannot_be_honoured(monkeypatch, capsy
     assert capsys.readouterr().err == ""
 
 
+def test_turbo_keeps_the_single_request_decode_path(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from mlx_dspark import server
+
+    target = SimpleNamespace(inkling_turbo={"precision": "qvgo8"}, model=SimpleNamespace(language_model=None))
+    engine = SimpleNamespace(mode="dflash", is_inkling=True, target=target)
+    monkeypatch.setattr(B, "supported", lambda lm: True)
+    monkeypatch.setattr(server, "BatchEngine", lambda *args, **kwargs: object())
+    assert server.maybe_batch_engine(engine, 2) is engine
+    assert "--max-batch 2 is OFF" in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------- the two slot kernels
 @metal
 @pytest.mark.parametrize("rows", [1, 3, 8])
@@ -304,10 +316,12 @@ def _solo_for(t, drafter, log):
 
 
 @metal
-def test_a_lone_request_runs_the_single_stream_loop_and_hands_over_both_ways():
+def test_a_lone_request_runs_the_single_stream_loop_and_hands_over_both_ways(monkeypatch):
     """Alone -> the single-stream loop; another request arrives -> it yields at a round and both
     decode together; the other finishes -> the loop picks the first one up again, with every
     context row of the batched stretch in the drafter's cache. The tokens are the greedy run's."""
+    # The server permits the handoff on the original bf16 weights.
+    monkeypatch.setenv("MLX_DSPARK_INKLING_TURBO", "0")
     t, _ = _target()
     drafter, log, arrivals = _Drafter(), [], []
     want_a, want_b = _greedy(t, PROMPTS[2], 24), _greedy(t, PROMPTS[0], 5)

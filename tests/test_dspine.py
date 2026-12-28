@@ -14,7 +14,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from mlx_lm.models.base import create_causal_mask
+from mlx_dspark._mlx_lm_compat import create_causal_mask
 
 from mlx_dspark.calibrate import dflash_cost_by_cap, measure_dflash_drafter_curve, tree_capable
 from mlx_dspark.dflash_model import (
@@ -348,7 +348,7 @@ def _tree_fixtures():
 
 
 @pytest.mark.parametrize("kind", ["dense", "hybrid"])
-def test_dflash_generate_with_a_dspine_head_reproduces_greedy(kind):
+def test_dflash_generate_with_a_dspine_head_reproduces_greedy(kind, monkeypatch):
     from mlx_dspark.generate import dflash_generate, greedy_generate
     from mlx_dspark.target import Target
 
@@ -365,6 +365,11 @@ def test_dflash_generate_with_a_dspine_head_reproduces_greedy(kind):
     for tree in (0, 11):
         res = dflash_generate(t, tok(), drafter, prompt_ids=prompt, max_new_tokens=40, tree=tree)
         assert res.token_ids[:40] == ref[:40]
+    monkeypatch.setattr("mlx_dspark.tree_sampling.SAMPLED_TREE_ENABLED", True)
+    tree_sample = dflash_generate(t, tok(), drafter, prompt_ids=prompt, max_new_tokens=8,
+                                  temperature=0.7, seed=1)
+    assert len(tree_sample.token_ids) == 8 and tree_sample.tree_rounds > 0
+    monkeypatch.setattr("mlx_dspark.tree_sampling.SAMPLED_TREE_ENABLED", False)
     sampled = dflash_generate(t, tok(), drafter, prompt_ids=prompt, max_new_tokens=8,
                               temperature=0.7, seed=1)
     assert len(sampled.token_ids) >= 1 and sampled.tree_rounds == 0

@@ -136,9 +136,10 @@ def check_environment(venv_python: Path) -> CheckResult:
         return CheckResult("Hardware & Runtime", "warn", f"macOS {mac_ver} · {mem_gb:.0f} GB (venv not found at {venv_python})", details)
 
     probe = (
-        "import json, mlx.core as mx; "
-        "out={'mlx': mx.__version__, 'mega_moe_native': False}; "
+        "import importlib.util, json, mlx.core as mx; "
+        "out={'mlx': mx.__version__, 'mega_moe_native': False, 'qwen4_turbo_native': False, 'qwen4_exp': importlib.util.find_spec('mlx_lm.models.qwen4_exp') is not None, 'qwen4_qsa_stripped': True}; "
         "exec('try:\\n import mlx_dspark._inkling_turbo_moe\\n out[\"mega_moe_native\"]=True\\nexcept Exception:\\n pass'); "
+        "exec('try:\\n import mlx_dspark.qwen4.native._qwen4_turbo as q\\n out[\"qwen4_turbo_native\"]=True\\n out[\"qwen4_qsa_stripped\"]=not hasattr(q, \"qsa_sparse_forward\")\\nexcept Exception:\\n pass'); "
         "print(json.dumps(out))"
     )
     try:
@@ -147,12 +148,15 @@ def check_environment(venv_python: Path) -> CheckResult:
         details.update(info)
         mlx_v = info.get("mlx", "?")
         native = bool(info.get("mega_moe_native"))
+        q4_native = bool(info.get("qwen4_turbo_native"))
+        q4_exp = bool(info.get("qwen4_exp"))
         native_str = "native MegaMoE OK" if native else "Python fused fallback (install cmake for native MegaMoE)"
-        status = "pass" if native else "warn"
+        q4_str = f" · Qwen4 Turbo {'OK' if q4_native else 'missing'}" + (" (qwen4_exp OK)" if q4_exp else " (qwen4_exp missing)")
+        status = "pass" if (native and q4_native and q4_exp and info.get("qwen4_qsa_stripped", True)) else "warn"
         return CheckResult(
             "Hardware & Runtime",
             status,
-            f"Apple Silicon · macOS {mac_ver} · {mem_gb:.0f} GB · mlx {mlx_v} · {native_str}",
+            f"Apple Silicon · macOS {mac_ver} · {mem_gb:.0f} GB · mlx {mlx_v} · {native_str}{q4_str}",
             details,
         )
     except Exception as exc:  # noqa: BLE001
@@ -172,17 +176,60 @@ def evaluate_worker_health(
         return CheckResult("Primary Worker", "fail", f"Status is {status_str!r} ({_progress_line(health)})", {"health": health})
 
     model = str(health.get("model") or "unknown")
+    target = str(health.get("target") or "")
     mode = str(health.get("mode") or "unknown")
     turbo = health.get("turbo") or {}
-    is_inkling = "inkling" in model.lower() or "inkling" in str(health.get("target") or "").lower()
+    is_inkling = "inkling" in model.lower() or "inkling" in target.lower()
+    is_qwen4 = (
+        "qwen4" in model.lower()
+        or "qwen4" in target.lower()
+        or turbo.get("family") == "qwen4_moe"
+    )
 
     details: dict[str, Any] = {
         "model": model,
         "mode": mode,
         "drafter": health.get("drafter"),
         "context_window": health.get("context_window"),
+        "max_input_tokens": health.get("max_input_tokens"),
+        "max_output_tokens": health.get("max_output_tokens"),
+        "slot_gib": health.get("slot_gib"),
+        "fallback_reason": health.get("fallback_reason") or turbo.get("fallback_reason"),
         "turbo": turbo,
     }
+
+    if is_qwen4:
+        issues: list[str] = []
+        if turbo.get("enabled") is not True:
+            issues.append("turbo.enabled=false")
+        if turbo.get("native_ext") is not True:
+            issues.append("native_ext=false")
+        if turbo.get("native_qsa") is not False:
+            issues.append(f"native_qsa={turbo.get('native_qsa')}")
+        if mode == "dflash":
+            if turbo.get("width") != 6:
+                issues.append(f"width={turbo.get('width')}")
+            if turbo.get("frspec_v") != 65536:
+                issues.append(f"frspec_v={turbo.get('frspec_v')}")
+            drafter_val = str(health.get("drafter") or "")
+            if "qwen4" not in drafter_val.lower() or "dflash" not in drafter_val.lower():
+                issues.append(f"drafter={drafter_val or 'missing'}")
+        fb_reason = health.get("fallback_reason") or turbo.get("fallback_reason")
+        if fb_reason:
+            issues.append(f"fallback_reason={fb_reason}")
+        if issues:
+            return CheckResult(
+                "Primary Worker",
+                "warn",
+                f"{model} ({mode}) active, but Qwen4 Turbo checks flagged: {', '.join(issues)}",
+                details,
+            )
+        return CheckResult(
+            "Primary Worker",
+            "pass",
+            f"{model} · {mode} · Qwen4 Turbo M3-OFF (width=6, {turbo.get('frspec_v')} FR-Spec, native OK)",
+            details,
+        )
 
     if is_inkling:
         missing = []
@@ -257,7 +304,7 @@ def check_mlxmonitor() -> CheckResult:
         major = 0
 
     try:
-        out = subprocess.check_output(["pgrep", "-fl", "MLXMonitor"], text=True, stderr=subprocess.DEVNULL).strip()
+        out = subprocess.check_output(["pgrep", "-x", "MLXMonitor"], text=True, stderr=subprocess.DEVNULL).strip()
     except subprocess.CalledProcessError:
         out = ""
 

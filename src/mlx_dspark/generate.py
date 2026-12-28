@@ -593,6 +593,22 @@ def greedy_generate(
 
     ``prompt_ids`` overrides ``prompt`` with a pre-tokenized prompt (the server passes a full
     multi-turn transcript this way); ``stop`` adds string stop-sequences (OpenAI ``stop``)."""
+    if getattr(target_model, "_qwen4", False):
+        from .qwen4.spec_loop import qwen4_generate
+
+        ids = prompt_ids if prompt_ids is not None else encode_prompt(
+            tokenizer, prompt, use_chat=apply_chat_template)
+        return qwen4_generate(
+            target_model, tokenizer, None,
+            prompt_ids=ids, cache=cache, reuse_len=reuse_len,
+            max_new_tokens=max_new_tokens, max_draft_tokens=0,
+            temperature=temperature, top_p=top_p, top_k=top_k,
+            presence_penalty=presence_penalty, frequency_penalty=frequency_penalty,
+            logprobs=logprobs, seed=seed, stop=stop,
+            on_text=on_text, on_round=on_round,
+            on_prefill=on_prefill, on_prefill_chunk=on_prefill_chunk,
+            prefill_marks=prefill_marks,
+        )
     if seed is not None:
         mx.random.seed(seed)
     eos_ids = eos_token_ids(tokenizer)
@@ -760,6 +776,24 @@ def dflash_generate(
     where the target cache does (the drafter's whole state), so the session's batched steps
     continue it and the next stretch restores the drafter from it.
     """
+    if getattr(target_model, "_qwen4", False):
+        from .qwen4.spec_loop import qwen4_generate
+
+        ids = prompt_ids if prompt_ids is not None else encode_prompt(
+            tokenizer, prompt, use_chat=apply_chat_template)
+        if drafter is not None and getattr(drafter, "embed_tokens", None) is None:
+            drafter.bind(target_model.model)
+        eff_max_draft = 5 if max_draft_tokens is None else max_draft_tokens
+        return qwen4_generate(
+            target_model, tokenizer, drafter,
+            prompt_ids=ids, cache=cache, ctx_caches=ctx_caches, reuse_len=reuse_len,
+            max_new_tokens=max_new_tokens, max_draft_tokens=eff_max_draft,
+            temperature=temperature, top_p=top_p, top_k=top_k,
+            seed=seed, stop=stop,
+            on_text=on_text, on_round=on_round,
+            on_prefill=on_prefill, on_prefill_chunk=on_prefill_chunk,
+            prefill_marks=prefill_marks,
+        )
     if seed is not None:
         mx.random.seed(seed)
     if getattr(drafter, "embed_tokens", None) is None:

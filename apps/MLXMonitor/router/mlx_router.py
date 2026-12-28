@@ -192,13 +192,16 @@ class PoolState:
                 if p not in live_ports and self.backends[p].in_flight == 0:
                     self.backends.pop(p, None)
 
-            # Prune stale sticky entries (> 30 min)
+            # Prune stale sticky entries (> 30 min, vanished, or no longer ready after unload/swap)
             cutoff = now - 1800.0
             self.sticky_affinity = {
-                k: v for k, v in self.sticky_affinity.items() if v[1] >= cutoff and v[0] in self.backends
+                k: v
+                for k, v in self.sticky_affinity.items()
+                if v[1] >= cutoff and v[0] in self.backends and self.backends[v[0]].is_ready
             }
 
-            # Update known deployed models catalog (never clear during brief restarts)
+            # Update known deployed models catalog (never clear during brief loading restarts,
+            # but clear stale routes when every backend is explicitly unloaded/no_model).
             ready_by_model: dict[str, list[Backend]] = {}
             for b in sorted(self.backends.values(), key=lambda x: x.port):
                 if b.is_ready:
@@ -220,6 +223,8 @@ class PoolState:
                     }
                 self.known_models = new_known
                 self._sync_pi_models_json_locked()
+            elif self.backends and all(b.status == "no_model" for b in self.backends.values()):
+                self.known_models = {}
 
     def _sync_pi_models_json_locked(self) -> None:
         if not self.known_models:

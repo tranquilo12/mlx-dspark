@@ -541,9 +541,22 @@ class Engine:
                     else None)          # dflash: [DFlashCtxWindow] (DFlashDraftModel)
         if self.mode == "dflash":
             checkpoint = True
+        import hashlib as _hashlib
+
+        fp_parts = [
+            str(self.target_repo),
+            str(self.drafter_repo or ""),
+            str(self.mode),
+            str(getattr(self.tokenizer, "chat_template", "") or ""),
+            str(getattr(getattr(self.drafter, "config", None), "target_layer_ids", "")),
+            str(getattr(self.drafter, "config_hash", "")),
+            str(getattr(self.target, "calibration_tag", "")),
+        ]
+        fingerprint = _hashlib.sha256("\0".join(fp_parts).encode("utf-8")).hexdigest()[:24]
         return PrefixCache(self.target.make_cache, make_ctx,
                            l2_dir=l2_dir, max_ram_bytes=max(0, max_ram_mb) * 1024 * 1024,
-                           slots=self.prefix_cache_slots, checkpoint=checkpoint)
+                           slots=self.prefix_cache_slots, checkpoint=checkpoint,
+                           fingerprint=fingerprint)
 
     def _boundary_probes(self) -> list[tuple[list[int], int]]:
         """Per-chat-template measurement of the *stable prompt boundary* for checkpoint-mode
@@ -794,6 +807,14 @@ class Engine:
                     if _turbo.turbo_enabled() and _turbo.install_turbo_drafter(draft):
                         if getattr(tgt, "inkling_turbo", None) is not None:
                             tgt.inkling_turbo["drafter_turbo"] = True
+            is_qwen4 = bool(getattr(tgt, "_qwen4", False))
+            if is_qwen4:
+                import mlx.core as _mx
+
+                from .qwen4.compat import default_cache_limit_bytes
+
+                _mx.set_cache_limit(default_cache_limit_bytes())
+                return (tgt, tok, draft, None, False, False, None, False)
             # small-M MMA verify kernel (see small_m_qmm.py): on for shapes the cached
             # probe proves faster on this machine, `small_m=False` forces it off (the
             # serve-side A/B issue #14 asked for). MUST precede calibrate()/static_cap —
@@ -842,7 +863,29 @@ class Engine:
 
         (tgt, tok, draft, cap_controller, small_m_active, sdpa_split_active, split_cfg,
          multirow_active) = executor.submit(_load_models).result()
+        is_qwen4 = bool(getattr(tgt, "_qwen4", False))
         user_pinned_cap = isinstance(max_draft_tokens, int)
+        if is_qwen4:
+            from .qwen4.compat import (
+                QWEN4_DEFAULT_CONTEXT,
+                QWEN4_DEFAULT_MAX_DRAFT,
+                QWEN4_DEFAULT_MAX_OUTPUT,
+            )
+
+            cap_controller = None
+            lookup_drafts = False
+            if mode == "dflash" and draft is not None:
+                if max_draft_tokens in (None, "auto") or (isinstance(max_draft_tokens, int) and max_draft_tokens <= 0):
+                    max_draft_tokens = QWEN4_DEFAULT_MAX_DRAFT
+                else:
+                    max_draft_tokens = max(1, min(int(max_draft_tokens), QWEN4_DEFAULT_MAX_DRAFT))
+            else:
+                max_draft_tokens = 0
+            if context_window is None:
+                context_window = QWEN4_DEFAULT_CONTEXT
+            if max_tokens_cap == 32768:
+                max_tokens_cap = QWEN4_DEFAULT_MAX_OUTPUT
+            prefix_cache_slots = min(prefix_cache_slots, 1)
         if max_draft_tokens == "auto":
             max_draft_tokens = None                     # controller drives, up to the full block
         elif (isinstance(max_draft_tokens, int) and max_draft_tokens <= 0
@@ -879,7 +922,7 @@ class Engine:
         # above already measured-or-loaded the curves; this reuses the same cache entry,
         # plus a one-time depth-slope backfill). A user-pinned cap is never overridden.
         depth_capper = None
-        if (not user_pinned_cap and cap_controller is None
+        if (not is_qwen4 and not user_pinned_cap and cap_controller is None
                 and mode in ("dspark", "dflash") and draft is not None):
             from .calibrate import calibrate
 
@@ -896,7 +939,7 @@ class Engine:
 
         tree = parse_tree_setting(tree)
         tree_nodes = None
-        if mode in ("dflash", "dspark") and draft is not None:
+        if not is_qwen4 and mode in ("dflash", "dspark") and draft is not None:
             from .calibrate import static_tree
 
             tree_nodes = executor.submit(
@@ -1023,11 +1066,18 @@ class Engine:
         ``/admin/load cpu_split`` re-arms it."""
         from . import generate as _gen
 
+        extra: dict = {}
+        if level == "critical" and getattr(getattr(self, "target", None), "_qwen4", False) and not getattr(self, "_busy", False):
+            release = getattr(self.drafter, "release_idle_state", None)
+            if callable(release):
+                release()
+                extra["draft_state"] = "released"
         if _gen.CPU_SPLIT is None or self.cpu_split_suspended is not None:
-            return {}
+            return extra
         self.cpu_split_suspended, self.cpu_split = self.cpu_split or _gen.CPU_SPLIT, None
         _gen.CPU_SPLIT = None
-        return {"cpu_split": "suspended"}
+        extra["cpu_split"] = "suspended"
+        return extra
 
     @property
     def active_requests(self) -> int:
@@ -1121,16 +1171,34 @@ class Engine:
                     on_prefill_chunk=on_prefill_chunk, tree=self.tree_nodes,
                 )
             elif self.mode == "dflash":
-                res = dflash_generate(
-                    self.target, self.tokenizer, self.drafter, prompt_ids=prompt_ids,
-                    cache=cache, ctx_caches=ctx, reuse_len=reuse_len,
-                    max_new_tokens=max_tokens, max_draft_tokens=eff_cap,
-                    cap_controller=self.cap_controller,
-                    temperature=temperature, top_p=top_p, top_k=top_k,
-                    seed=seed, stop=stop, on_text=on_text, on_round=on_round,
-                    on_prefill=on_prefill, prefill_marks=prefill_marks,
-                    on_prefill_chunk=on_prefill_chunk, tree=self.tree_nodes,
-                )
+                if getattr(self.target, "_qwen4", False):
+                    from .qwen4.spec_loop import qwen4_generate
+
+                    res = qwen4_generate(
+                        self.target, self.tokenizer, self.drafter, prompt_ids=prompt_ids,
+                        cache=cache, ctx_caches=ctx, reuse_len=reuse_len,
+                        max_new_tokens=max_tokens,
+                        max_draft_tokens=5 if eff_cap is None else eff_cap,
+                        temperature=temperature, top_p=top_p, top_k=top_k,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
+                        logprobs=logprobs,
+                        seed=seed, stop=stop, on_text=on_text,
+                        on_round=on_round, on_prefill=on_prefill,
+                        prefill_marks=prefill_marks,
+                        on_prefill_chunk=on_prefill_chunk,
+                    )
+                else:
+                    res = dflash_generate(
+                        self.target, self.tokenizer, self.drafter, prompt_ids=prompt_ids,
+                        cache=cache, ctx_caches=ctx, reuse_len=reuse_len,
+                        max_new_tokens=max_tokens, max_draft_tokens=eff_cap,
+                        cap_controller=self.cap_controller,
+                        temperature=temperature, top_p=top_p, top_k=top_k,
+                        seed=seed, stop=stop, on_text=on_text, on_round=on_round,
+                        on_prefill=on_prefill, prefill_marks=prefill_marks,
+                        on_prefill_chunk=on_prefill_chunk, tree=self.tree_nodes,
+                    )
             elif self.mode == "lookup":
                 res = lookup_generate(
                     self.target, self.tokenizer, prompt_ids=prompt_ids,
@@ -2370,6 +2438,8 @@ def maybe_batch_engine(engine: Engine, max_batch: int):
     caches cannot roll back."""
     from .batch_engine import batch_spec_supported, batchable
 
+    if getattr(getattr(engine, "target", None), "_qwen4", False):
+        return engine
     inkling = getattr(engine, "is_inkling", False)
     if max_batch <= 1 or engine.mode not in (("dspark", "dflash", "baseline") if inkling
                                              else ("dspark", "baseline")):
@@ -2380,6 +2450,13 @@ def maybe_batch_engine(engine: Engine, max_batch: int):
         # (inkling_batch) — when the pieces it stands on cleared their self-test at load.
         from .inkling_batch import supported
 
+        # In qvgo8 a handoff from the single stream to the batched kernel
+        # can change greedy tokens. Keep each slot serial until they agree.
+        if (engine.mode != "baseline"
+                and (getattr(engine.target, "inkling_turbo", None) or {}).get("precision") == "qvgo8"):
+            print(f"[inkling] --max-batch {max_batch} is OFF for qvgo8. "
+                  "Use separate router slots for parallel requests.", file=sys.stderr)
+            return engine
         if supported(engine.target.model.language_model):
             return BatchEngine(engine, max_batch=max_batch)
         from .inkling import MLX_VLM_INSTALL
@@ -2597,8 +2674,15 @@ class EngineHolder:
                     self._load_kwargs["enable_thinking"] = None if enable_thinking else False
                 if reasoning_effort is not None:
                     self._load_kwargs["reasoning_effort"] = reasoning_effort
+                prev_model = self._load_kwargs.get("model")
                 kwargs = dict(self._load_kwargs)
                 kwargs["model"] = model
+                if prev_model is None or str(prev_model) != str(model):
+                    # Model-specific startup bindings (--drafter/--target/--family) must not leak
+                    # across a model change; re-resolve the new model's paired drafter cleanly.
+                    kwargs.pop("drafter", None)
+                    kwargs.pop("target", None)
+                    kwargs.pop("family", None)
                 if mode is not None:
                     kwargs["mode"] = mode
                 if max_draft is not None:
@@ -2636,7 +2720,7 @@ class EngineHolder:
                 engine = maybe_batch_engine(engine, self._max_batch)
                 self._engine = engine
                 self._load_target_model = engine.model_id
-                self._load_mode = engine.mode
+                self._load_mode = getattr(engine, "mode", None)
             except Exception as e:
                 self._load_error = str(e)
                 raise
@@ -2828,6 +2912,21 @@ def make_handler(engine: Engine, api_key: str | None):
                 return False
             return True
 
+        def _reject_if_critical_pressure(self, *, anthropic: bool = False) -> bool:
+            """Reject new generation requests with 503 when live OS memory pressure is critical."""
+            guard = getattr(engine, "memory_guard", None)
+            if guard is not None and getattr(guard, "level", "normal") == "critical":
+                from .roofline import memory_pressure
+
+                if memory_pressure().get("label") == "critical":
+                    msg = "memory_pressure_critical: refusing new request until memory pressure clears"
+                    if anthropic:
+                        self._send_json(503, A.error_body(msg, "overloaded_error"))
+                    else:
+                        self._send_error(503, msg, "memory_pressure_critical")
+                    return True
+            return False
+
         def do_GET(self):
             route = self._route()
             # With --api-key set, every route but /health needs the key (issue #27: the
@@ -2929,7 +3028,16 @@ def make_handler(engine: Engine, api_key: str | None):
                     # shows its switch only where /admin/load's "target_bits" does something
                     "target_bits_supported": bool(getattr(getattr(engine, "target", None),
                                                           "_inkling", False)),
-                    "turbo": getattr(getattr(engine, "target", None), "inkling_turbo", None),
+                    "turbo": getattr(getattr(engine, "target", None), "inkling_turbo", None) or getattr(getattr(engine, "target", None), "qwen4_turbo", None),
+                    "slot_gib": (
+                        48 if getattr(getattr(engine, "target", None), "_qwen4", False)
+                        else 24 if getattr(getattr(engine, "target", None), "_inkling", False)
+                        else None
+                    ),
+                    "max_input_tokens": getattr(engine, "context_window", None),
+                    "fallback_reason": (
+                        getattr(getattr(engine, "target", None), "qwen4_turbo", None) or {}
+                    ).get("fallback_reason"),
                     # {code, level, message, action} rows a client shows as a banner: live
                     # macOS memory pressure + the engine's load-time notes (the context-
                     # window RAM estimate used to reach only stderr). Empty when all is well.
@@ -3462,6 +3570,8 @@ def make_handler(engine: Engine, api_key: str | None):
             }
 
         def _chat(self, req: dict):
+            if self._reject_if_critical_pressure():
+                return
             messages = req.get("messages")
             if not isinstance(messages, list) or not messages:
                 return self._send_error(400, "'messages' must be a non-empty list")
@@ -3491,6 +3601,8 @@ def make_handler(engine: Engine, api_key: str | None):
             self._run(req, prompt_ids, chat=True)
 
         def _completions(self, req: dict):
+            if self._reject_if_critical_pressure():
+                return
             prompt = req.get("prompt")
             if isinstance(prompt, list):  # OpenAI allows a batch; we take the first
                 prompt = prompt[0] if prompt else ""
@@ -3542,6 +3654,8 @@ def make_handler(engine: Engine, api_key: str | None):
                     400, A.error_body(f"could not apply chat template: {e}"))
 
         def _messages(self, req: dict):
+            if self._reject_if_critical_pressure(anthropic=True):
+                return
             prompt_ids, err = self._anthropic_prompt(req)
             if prompt_ids is None:
                 return err
@@ -3647,6 +3761,8 @@ def make_handler(engine: Engine, api_key: str | None):
 
         # -- OpenAI Responses API (the dialect Codex speaks once wire_api = "responses") --
         def _responses(self, req: dict):
+            if self._reject_if_critical_pressure():
+                return
             input_ = req.get("input")
             if input_ is None:
                 return self._send_json(400, R.error_body("'input' is required"))

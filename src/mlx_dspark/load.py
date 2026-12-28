@@ -335,6 +335,20 @@ REGISTRY = [
          "gain": "+32% plain decoding, +15% with the drafter",
          "caveat": "not the released weights: about 1.6% of next-token choices differ, "
                    "all near-ties"}},
+    # Qwen4-35B-A3B (qwen4_moe / qwen4_exp hybrid: 40 layers, GDN + QSA + PLE, 256 experts
+    # top-8, 248,320 vocab). Frozen Track 1 M3-OFF linear m=6 champion with RadixArk DFlash 2
+    # + 65,536-row FR-Spec rank-plus-norm shortlist. Nested 43GB checkpoint subdir inside the
+    # multi-quant HF repo — allow_patterns prevents downloading the sibling 34GB folder.
+    {"id": "qwen4-35b-a3b",
+     "target": "orcarouter/Qwen4-35B-A3B-abliterated-MLX",
+     "dflash": "RadixArk/Qwen4-35B-A3B-Dflash2",
+     "mode": "dflash", "lookup_drafts": False,
+     "model_type": "qwen4_moe",
+     "subdir": "Qwen4-35B-A3B-abliterated-MLX-43GB",
+     "allow_patterns": ["Qwen4-35B-A3B-abliterated-MLX-43GB/*"],
+     "ram": "~46 GB", "slot_gib": 48,
+     "max_input_tokens": 32768, "max_output_tokens": 4096,
+     "speedup": "~2.3× (~101 tok/s)"},
 ]
 
 # legacy `--family` / load_pair("qwen3") values -> a concrete target repo (deprecated).
@@ -358,13 +372,29 @@ def _registry_entry(target: str) -> dict | None:
             return entry
     typed = [entry for entry in REGISTRY if entry.get("model_type")]
     if typed and os.path.isdir(str(target)):
+        from .qwen4.compat import is_qwen4_config, resolve_nested_checkpoint
+
+        cfg_dir = resolve_nested_checkpoint(str(target))
         try:
-            with open(os.path.join(str(target), "config.json")) as f:
-                model_type = str(json.load(f).get("model_type", ""))
+            with open(os.path.join(str(cfg_dir), "config.json")) as f:
+                cfg = json.load(f)
         except (OSError, ValueError, AttributeError):
             return None
+        if is_qwen4_config(cfg):
+            return next((entry for entry in typed if entry["model_type"] == "qwen4_moe"), None)
+        model_type = str(cfg.get("model_type", ""))
         return next((entry for entry in typed if entry["model_type"] == model_type), None)
     return None
+
+
+def snapshot_allow_patterns(repo_or_path: str | None) -> list[str] | None:
+    """HF ``allow_patterns`` declared by a registry row (multi-quant repos such as Qwen4)."""
+    # Only the exact target repository has this folder layout. The drafter
+    # shares its model family name but keeps config.json at the root.
+    key = str(repo_or_path or "").rstrip("/").casefold()
+    entry = next((row for row in REGISTRY if row["target"].casefold() == key), None)
+    patterns = (entry or {}).get("allow_patterns")
+    return list(patterns) if patterns else None
 
 
 def runtime_gap(repo_or_path: str | None) -> str | None:
@@ -381,6 +411,10 @@ def runtime_gap(repo_or_path: str | None) -> str | None:
 
         if not mlx_vlm_supports_inkling2(model_type):
             return MLX_VLM_HINT
+    if model_type in ("qwen4_moe", "qwen4_exp", "qwen4_moe_text"):
+        from .qwen4.compat import qwen4_runtime_gap
+
+        return qwen4_runtime_gap()
     return None
 
 
@@ -627,12 +661,24 @@ def extra_model_roots() -> tuple[str, ...]:
 
 def is_mlx_model_dir(path: str) -> bool:
     """Whether ``path`` holds an MLX-loadable checkpoint (config + safetensors) — what
-    separates an LM Studio MLX download from a GGUF one our target loaders can't read."""
+    separates an LM Studio MLX download from a GGUF one our target loaders can't read.
+    Also accepts a nested Qwen4 checkpoint subdirectory."""
     try:
         names = os.listdir(path)
     except OSError:
         return False
-    return "config.json" in names and any(n.endswith(".safetensors") for n in names)
+    if "config.json" in names and any(n.endswith(".safetensors") for n in names):
+        return True
+    from .qwen4.compat import is_qwen4_config, resolve_nested_checkpoint
+
+    nested = resolve_nested_checkpoint(path)
+    if str(nested) != os.path.abspath(path) and str(nested) != path:
+        try:
+            with open(nested / "config.json") as f:
+                return is_qwen4_config(json.load(f))
+        except (OSError, ValueError):
+            return False
+    return False
 
 
 def local_dir(repo_or_path: str | None) -> str | None:
@@ -667,7 +713,9 @@ def local_dir(repo_or_path: str | None) -> str | None:
         return None
     expanded = os.path.expanduser(repo_or_path)
     if os.path.isdir(expanded):
-        return expanded
+        from .qwen4.compat import resolve_nested_checkpoint
+
+        return str(resolve_nested_checkpoint(expanded))
     models = os.path.expanduser("~/.cache/mlx_dspark/models")
     stripped = repo_or_path.rstrip("/")
     base = os.path.basename(stripped)
@@ -703,8 +751,17 @@ def _resolve(repo_or_path: str) -> str:
     # complete HF-cache copy never touches the network either.
     local = local_dir(repo_or_path)
     if local is not None:
-        return local
-    return snapshot_download(repo_or_path)
+        from .qwen4.compat import resolve_nested_checkpoint
+
+        return str(resolve_nested_checkpoint(local))
+    patterns = snapshot_allow_patterns(repo_or_path)
+    if patterns:
+        path = snapshot_download(repo_or_path, allow_patterns=patterns)
+    else:
+        path = snapshot_download(repo_or_path)
+    from .qwen4.compat import resolve_nested_checkpoint
+
+    return str(resolve_nested_checkpoint(path))
 
 
 def load_drafter(
@@ -928,6 +985,17 @@ def load_dflash(repo_or_path: str, *, quantize: bool = True, bits: int = 4, grou
     path = _resolve(repo_or_path)
     with open(os.path.join(path, "config.json")) as f:
         cfg = json.load(f)
+    dfc_probe = cfg.get("dflash_config") or {}
+    if (
+        int(dfc_probe.get("mask_token_id", cfg.get("mask_token_id", 0)) or 0) == 248077
+        and tuple(int(x) for x in (dfc_probe.get("target_layer_ids") or cfg.get("target_layer_ids") or ()))
+        == (19, 23, 27, 31, 35)
+        and int(cfg.get("vocab_size", 0) or 0) == 248320
+    ):
+        # Strictly preserve bf16/checkpoint weights (no implicit nn.quantize) for Qwen4 DFlash 2.
+        from .qwen4.compat import load_qwen4_drafter_bundle
+
+        return load_qwen4_drafter_bundle(path, target_model=None)
     if cfg.get("markov_rank"):
         # Community hybrids exist (DFlash block-16 backbone + a DSpark Markov head,
         # e.g. Hikari07jp/DSpark-Gemma-4-31B-draft) — our vendored z-lab DFlashDraftModel
@@ -1062,11 +1130,24 @@ def _route_target(cfg: dict) -> str:
     multimodal checkpoint (its sanitize drops the vision tower) route to mlx-lm despite the
     vision_config — text generation is what this project serves, and only the mlx-lm path
     has the replicated-loop hidden-state tap the drafters need (qwen3_5 = Qwen3.6/Bonsai)."""
-    _TEXT_CAPABLE_MM = {"qwen3_5", "qwen3_5_moe"}
+    _TEXT_CAPABLE_MM = {"qwen3_5", "qwen3_5_moe", "qwen4_moe", "qwen4_exp"}
     if cfg.get("model_type") in _TEXT_CAPABLE_MM:
         from importlib.util import find_spec
-        if find_spec(f"mlx_lm.models.{cfg['model_type']}") is not None:
-            return "mlx_lm"
+        mt = cfg.get("model_type")
+        if mt in ("qwen4_moe", "qwen4_exp"):
+            if find_spec("mlx_lm.models.qwen4_exp") is not None:
+                return "mlx_lm"
+        else:
+            candidates = [mt]
+            try:
+                from mlx_lm.utils import MODEL_REMAPPING
+                mapped = MODEL_REMAPPING.get(mt)
+                if mapped and mapped not in candidates:
+                    candidates.append(mapped)
+            except ImportError:
+                pass
+            if any(find_spec(f"mlx_lm.models.{name}") is not None for name in candidates):
+                return "mlx_lm"
     if "vision_config" in cfg or "audio_config" in cfg:
         return "mlx_vlm"
     model_type = cfg.get("model_type", "")
@@ -1246,6 +1327,22 @@ def load_target(repo_or_path: str = DEFAULT_TARGET, *, require_tap: bool = False
 
         if not mlx_vlm_supports_inkling2(cfg["model_type"]):
             raise ValueError(f"{repo_or_path}: {MLX_VLM_HINT}")
+    from pathlib import Path as _Path
+
+    from .qwen4.compat import (
+        is_qwen4_config as _is_qwen4_config,
+        is_qwen4_target as _is_qwen4_target,
+        qwen4_runtime_gap as _qwen4_runtime_gap,
+        verify_qwen4_target_config as _verify_qwen4_target_config,
+        VOCAB_SIZE as _QWEN4_VOCAB_SIZE,
+    )
+
+    _is_qwen4 = _is_qwen4_config(cfg)
+    if _is_qwen4:
+        _qgap = _qwen4_runtime_gap()
+        if _qgap:
+            raise ValueError(f"{repo_or_path}: {_qgap}")
+        _verify_qwen4_target_config(_Path(path))
     def _prog(stage: str, pct: float, detail: str) -> None:
         if on_progress is not None:
             try:
@@ -1315,9 +1412,19 @@ def load_target(repo_or_path: str = DEFAULT_TARGET, *, require_tap: bool = False
     finally:
         if _mx_mod is not None and _orig_mx_load is not None:
             _mx_mod.load = _orig_mx_load
+    if _is_qwen4:
+        if not _is_qwen4_target(model):
+            raise ValueError(f"{path}: loaded model class is not qwen4_exp")
+        if int(model.args.text.vocab_size) != _QWEN4_VOCAB_SIZE:
+            raise ValueError(
+                f"{path}: unexpected vocab_size {model.args.text.vocab_size} "
+                f"(expected {_QWEN4_VOCAB_SIZE})"
+            )
+        model.eval()
+        model._qwen4_checkpoint_dir = str(path)
     target = Target(model, tokenizer, kv_bits=kv_bits, kv_group_size=kv_group_size,
                     target_bits=target_bits, on_progress=on_progress)
-    if require_tap:
+    if require_tap and not getattr(target, "_qwen4", False):
         _prog("tap", 0.72, "Verifying hidden-state tap")
         target.verify_tap()
     return target, tokenizer

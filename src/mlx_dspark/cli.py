@@ -220,23 +220,25 @@ def cmd_generate(argv: list[str]) -> None:
     # small-M MMA verify kernel: amortize the 4-bit weight read across verify rows 6-8
     # (see small_m_qmm.py). Must run BEFORE calibrate()/static_cap below — the cap
     # curves have to be measured with the same kernel dispatch generation will use.
-    from .calibrate import apply_sdpa_split, apply_small_m
+    is_qwen4 = bool(getattr(target, "_qwen4", False))
+    if not is_qwen4:
+        from .calibrate import apply_sdpa_split, apply_small_m
 
-    apply_small_m(target, drafter, target_repo=target_repo, drafter_repo=drafter_repo,
-                  enabled=False if args.small_m is False else None)
-    # sdpa-split: dodge mlx's wide-q SDPA cliff on the long-context verify (see sdpa_split.py).
-    # Also before calibrate() so the verify curve is measured with the split live.
-    apply_sdpa_split(target, target_repo=target_repo,
-                     enabled=False if args.sdpa_split is False else None)
-    # multi-row attention kernel (see multirow_attn.py) — same rails, same ordering
-    from .calibrate import apply_multirow_attn
+        apply_small_m(target, drafter, target_repo=target_repo, drafter_repo=drafter_repo,
+                      enabled=False if args.small_m is False else None)
+        # sdpa-split: dodge mlx's wide-q SDPA cliff on the long-context verify (see sdpa_split.py).
+        # Also before calibrate() so the verify curve is measured with the split live.
+        apply_sdpa_split(target, target_repo=target_repo,
+                         enabled=False if args.sdpa_split is False else None)
+        # multi-row attention kernel (see multirow_attn.py) — same rails, same ordering
+        from .calibrate import apply_multirow_attn
 
-    apply_multirow_attn(target, drafter, enabled=False if args.multirow_attn is False else None)
+        apply_multirow_attn(target, drafter, enabled=False if args.multirow_attn is False else None)
 
     max_draft = _parse_max_draft(args.max_draft, ap)
     cap_controller = None
     if max_draft == "auto":
-        if args.mode in ("dspark", "dflash"):
+        if not is_qwen4 and args.mode in ("dspark", "dflash"):
             from .calibrate import calibrate
 
             cap_controller = calibrate(target, drafter, mode=args.mode,
@@ -245,16 +247,17 @@ def cmd_generate(argv: list[str]) -> None:
 
     if args.wired_limit:
         apply_wired_limit()
-    # prefill wide-GEMM path: dequantize the weight once above a calibrated row count
-    # instead of paying quantized_matmul's per-tile dequant (see wide_gemm.py)
-    from .calibrate import apply_wide_gemm
+    if not is_qwen4:
+        # prefill wide-GEMM path: dequantize the weight once above a calibrated row count
+        # instead of paying quantized_matmul's per-tile dequant (see wide_gemm.py)
+        from .calibrate import apply_wide_gemm
 
-    apply_wide_gemm(target, drafter, target_repo=target_repo, min_rows=args.wide_gemm_min)
-    # prefill CPU co-prefill: a measured fraction of each wide matmul's rows runs on the
-    # CPU stream concurrently with the GPU (see wide_gemm.py)
-    from .calibrate import apply_cpu_split
+        apply_wide_gemm(target, drafter, target_repo=target_repo, min_rows=args.wide_gemm_min)
+        # prefill CPU co-prefill: a measured fraction of each wide matmul's rows runs on the
+        # CPU stream concurrently with the GPU (see wide_gemm.py)
+        from .calibrate import apply_cpu_split
 
-    apply_cpu_split(target, drafter, target_repo=target_repo, frac=args.cpu_split)
+        apply_cpu_split(target, drafter, target_repo=target_repo, frac=args.cpu_split)
     on_text = None if args.no_stream else _emit
     print("\n" + "=" * 64)
     print(f"  ▶  {label}   ·   {target_repo.split('/')[-1]}")
@@ -304,28 +307,32 @@ def cmd_generate(argv: list[str]) -> None:
         if res.lookup_rounds:
             extra += f" · {res.lookup_rounds} lookup rounds"
     elif args.mode == "dflash":
-        cap = None if (max_draft is None or max_draft <= 0) else max_draft
-        if max_draft is None and cap_controller is None:
-            # No explicit --max-draft: derive the cap from THIS machine+model+quant's
-            # measured curves, exactly like dspark above. The old hardcoded "full block"
-            # was an M4-Pro measurement (static_cap reproduces it there: 7 on both
-            # Qwen3.8-27B quants); other chips get their own argmax. <=0 stays an
-            # explicit full-block request; failure falls back to the full block too.
-            from .calibrate import static_cap
+        if is_qwen4:
+            cap = 5 if (max_draft is None or max_draft <= 0) else max(1, min(int(max_draft), 5))
+            tree_nodes = None
+        else:
+            cap = None if (max_draft is None or max_draft <= 0) else max_draft
+            if max_draft is None and cap_controller is None:
+                # No explicit --max-draft: derive the cap from THIS machine+model+quant's
+                # measured curves, exactly like dspark above. The old hardcoded "full block"
+                # was an M4-Pro measurement (static_cap reproduces it there: 7 on both
+                # Qwen3.8-27B quants); other chips get their own argmax. <=0 stays an
+                # explicit full-block request; failure falls back to the full block too.
+                from .calibrate import static_cap
 
-            fb = max(1, int(getattr(drafter.config, "block_size", 8)) - 1)
-            cap = static_cap(target, drafter, mode="dflash", target_repo=target_repo,
-                             drafter_repo=drafter_repo, fallback=fb)
-            print(f"  cap {cap} (measured for this model+quant; override with --max-draft)")
-        from .calibrate import static_tree, tree_capable
+                fb = max(1, int(getattr(drafter.config, "block_size", 8)) - 1)
+                cap = static_cap(target, drafter, mode="dflash", target_repo=target_repo,
+                                 drafter_repo=drafter_repo, fallback=fb)
+                print(f"  cap {cap} (measured for this model+quant; override with --max-draft)")
+            from .calibrate import static_tree, tree_capable
 
-        tree_nodes = static_tree(target, drafter, setting=args.tree, target_repo=target_repo,
-                                 drafter_repo=drafter_repo, cap=cap)
-        if args.temperature <= 0 and tree_capable(drafter):
-            print("  tree: " + ("off (chain)" if tree_nodes is None else
-                                "best-first, the chain's width" if tree_nodes == 0 else
-                                f"best-first, {tree_nodes} nodes")
-                  + " (override with --tree)")
+            tree_nodes = static_tree(target, drafter, setting=args.tree, target_repo=target_repo,
+                                     drafter_repo=drafter_repo, cap=cap)
+            if args.temperature <= 0 and tree_capable(drafter):
+                print("  tree: " + ("off (chain)" if tree_nodes is None else
+                                    "best-first, the chain's width" if tree_nodes == 0 else
+                                    f"best-first, {tree_nodes} nodes")
+                      + " (override with --tree)")
         res = dflash_generate(
             target, tok, drafter, args.prompt,
             max_new_tokens=args.max_new_tokens, max_draft_tokens=cap,

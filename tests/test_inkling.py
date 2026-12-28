@@ -794,7 +794,8 @@ def test_target_inkling_verify_rollback_equals_plain_forwards():
     assert t._txn is None
 
 
-def test_target_inkling_target_bits_quantizes_tags_the_curve_and_still_rolls_back():
+def test_target_inkling_target_bits_quantizes_tags_the_curve_and_still_rolls_back(monkeypatch):
+    monkeypatch.setenv("MLX_DSPARK_INKLING_TURBO", "0")
     from mlx_dspark.target import Target
 
     t = Target(_tiny_inkling(), tokenizer=None, target_bits=8)
@@ -1021,7 +1022,9 @@ def _tiny_inkling_dflash2(target, softcap_mode="after_correction"):
     return d.bind(target.model)
 
 
-def test_a_dflash_head_binds_the_inkling_embed_head_and_real_vocabulary():
+def test_a_dflash_head_binds_the_inkling_embed_head_and_real_vocabulary(monkeypatch):
+    monkeypatch.setenv("MLX_DSPARK_INKLING_TURBO", "0")
+    monkeypatch.setattr("mlx_dspark.inkling.DFLASH_HEAD_BITS", 0)
     from mlx_dspark.target import Target
 
     model = _tiny_inkling()

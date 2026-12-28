@@ -122,7 +122,7 @@ def test_tap_at_loop_boundary_is_post_norm():
     _, fused = t.run(ids, t.make_cache(), [1])          # boundary tap: end of loop 0
     mm = t.model.model
     h = mm.embed_tokens(ids)
-    from mlx_lm.models.base import create_attention_mask
+    from mlx_dspark._mlx_lm_compat import create_attention_mask
     cache = t.make_cache()
     mask = create_attention_mask(h, cache[0])
     for layer, c in zip(mm.layers, cache[:2]):

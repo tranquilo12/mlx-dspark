@@ -107,7 +107,7 @@ def test_window_through_prefix_cache_boundary_and_rung_trim():
 def _orig_attention_call(attn, x, x_ctx, rope, cache):
     """The attention written out the plain way — append the ctx rows, concatenate the block's
     onto the window, mask by position — the reference the in-place write must match."""
-    from mlx_lm.models.base import create_causal_mask
+    from mlx_dspark._mlx_lm_compat import create_causal_mask
 
     B, L, _ = x.shape
     S = x_ctx.shape[1]

@@ -6,6 +6,7 @@ import importlib.util
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "doctor.py"
 SPEC = importlib.util.spec_from_file_location("mlx_dspark_doctor", SCRIPT_PATH)
@@ -16,6 +17,16 @@ SPEC.loader.exec_module(doctor)
 
 
 class DoctorEvaluationTests(unittest.TestCase):
+    def test_monitor_does_not_match_an_unrelated_command_line(self):
+        def lookup(args, **kwargs):
+            if args == ["pgrep", "-x", "MLXMonitor"]:
+                raise doctor.subprocess.CalledProcessError(1, args)
+            return "12345 /bin/sh -c cat apps/MLXMonitor/build_app.sh"
+
+        with patch.object(doctor.subprocess, "check_output", side_effect=lookup), \
+                patch.object(doctor.platform, "mac_ver", return_value=("26.0", "", "")):
+            self.assertEqual(doctor.check_mlxmonitor().status, "warn")
+
     def test_inkling_turbo_v3_health_passes(self) -> None:
         health = {
             "status": "ok",
@@ -89,6 +100,56 @@ class DoctorEvaluationTests(unittest.TestCase):
         text, chunks = doctor.parse_sse_chat_chunks(lines)
         self.assertEqual(text, "1, 2, 3")
         self.assertEqual(chunks, 2)
+
+    def test_qwen4_turbo_m3_off_passes(self) -> None:
+        health = {
+            "status": "ok",
+            "model": "Qwen4-35B-A3B-abliterated-MLX",
+            "target": "orcarouter/Qwen4-35B-A3B-abliterated-MLX",
+            "mode": "dflash",
+            "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "turbo": {
+                "enabled": True,
+                "family": "qwen4_moe",
+                "kernel": "qwen4_turbo_m3_off",
+                "native_ext": True,
+                "native_qsa": False,
+                "width": 6,
+                "frspec_v": 65536,
+            },
+        }
+        res = doctor.evaluate_worker_health(health)
+        self.assertEqual(res.status, "pass")
+        self.assertIn("M3-OFF", res.summary)
+        self.assertIn("65536", res.summary)
+
+    def test_qwen4_flags_qsa_fallback_and_missing_ext(self) -> None:
+        base = {
+            "status": "ok",
+            "model": "Qwen4-35B-A3B-abliterated-MLX",
+            "target": "orcarouter/Qwen4-35B-A3B-abliterated-MLX",
+            "mode": "dflash",
+            "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2",
+            "turbo": {
+                "enabled": True,
+                "family": "qwen4_moe",
+                "native_ext": True,
+                "native_qsa": False,
+                "width": 6,
+                "frspec_v": 65536,
+            },
+        }
+        bad_qsa = dict(base, turbo={**base["turbo"], "native_qsa": True})
+        self.assertEqual(doctor.evaluate_worker_health(bad_qsa).status, "warn")
+        self.assertIn("native_qsa=True", doctor.evaluate_worker_health(bad_qsa).summary)
+
+        fb = dict(base, fallback_reason="unrestricted_sampling_stock_fallback")
+        self.assertEqual(doctor.evaluate_worker_health(fb).status, "warn")
+        self.assertIn("fallback_reason=", doctor.evaluate_worker_health(fb).summary)
+
+        no_ext = dict(base, turbo={**base["turbo"], "enabled": False, "native_ext": False})
+        self.assertEqual(doctor.evaluate_worker_health(no_ext).status, "warn")
+        self.assertIn("native_ext=false", doctor.evaluate_worker_health(no_ext).summary)
 
 
 if __name__ == "__main__":

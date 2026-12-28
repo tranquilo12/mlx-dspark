@@ -30,6 +30,7 @@ apps/MacApp/build.noindex/
 
 # Local native turbo C++/Metal extension binary & build artifacts
 src/mlx_dspark/_inkling_turbo_moe*.so
+src/mlx_dspark/qwen4/native/_qwen4_turbo*.so
 .build/
 .mlx-version
 apps/MLXMonitor/.build/

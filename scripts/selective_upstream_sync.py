@@ -223,8 +223,8 @@ def verify_worktree(wt: Path, repo: Path, policy: dict, py_exe: Path, *, ci_mode
     if inv_errs:
         return False, inv_errs
 
-    # 2. Bytecode compile all Python files under src/mlx_dspark/
-    py_files = sorted((wt / "src" / "mlx_dspark").glob("*.py"))
+    # 2. Bytecode compile all Python files under src/mlx_dspark/ (incl. qwen4/)
+    py_files = sorted((wt / "src" / "mlx_dspark").rglob("*.py"))
     comp = run([str(py_exe), "-m", "py_compile", *[str(p) for p in py_files]], check=False)
     if comp.returncode != 0:
         errors.append(f"py_compile failed:\n{comp.stderr.strip()}")
@@ -248,14 +248,21 @@ def verify_worktree(wt: Path, repo: Path, policy: dict, py_exe: Path, *, ci_mode
     wt_so = wt / "src" / "mlx_dspark" / Path(live_sos[0]).name
     if not wt_so.exists():
         wt_so.symlink_to(live_sos[0])
+    q4_sos = glob.glob(str(repo / "src" / "mlx_dspark" / "qwen4" / "native" / "_qwen4_turbo*.so"))
+    if q4_sos:
+        wt_q4_so = wt / "src" / "mlx_dspark" / "qwen4" / "native" / Path(q4_sos[0]).name
+        wt_q4_so.parent.mkdir(parents=True, exist_ok=True)
+        if not wt_q4_so.exists():
+            wt_q4_so.symlink_to(q4_sos[0])
 
     smoke = (
         "import mlx_dspark, mlx_dspark.inkling_turbo as T, mlx_dspark.tree_sampling as TS, "
-        "mlx_dspark._inkling_turbo_moe as TM, mlx_dspark.target as TG, "
-        "mlx_dspark.generate as G, mlx_dspark.server as S, mlx_dspark.cli as C; "
+        "mlx_dspark._inkling_turbo_moe as TM, mlx_dspark.qwen4 as Q4, "
+        "mlx_dspark.target as TG, mlx_dspark.generate as G, mlx_dspark.server as S, mlx_dspark.cli as C; "
         "assert mlx_dspark.__file__.startswith(r'" + str(wt) + "'), mlx_dspark.__file__; "
         "assert T.turbo_enabled() and T.turbo_precision_mode() in ('qvgo8','head8','bf16'); "
         "assert hasattr(TM, 'TurboMoELayer') and hasattr(TS, 'device_sampled_tree'); "
+        "assert hasattr(Q4, 'is_unrestricted_sampling'); "
         "print('SMOKE_OK', mlx_dspark.__file__)"
     )
     env = os.environ.copy()
@@ -276,20 +283,24 @@ def current_mlx_version(py_exe: Path) -> str:
 
 
 def rebuild_native_extension(repo: Path, py_exe: Path) -> bool:
-    build_py = repo / "native" / "turbo_moe" / "build.py"
-    if not build_py.exists():
-        print(f"ERROR: missing {build_py}", file=sys.stderr)
-        return False
+    builders = [repo / "native" / "turbo_moe" / "build.py"]
+    q4_build = repo / "native" / "qwen4_turbo" / "build.py"
+    if q4_build.exists():
+        builders.append(q4_build)
     ver = current_mlx_version(py_exe)
-    print(f"Rebuilding _inkling_turbo_moe against MLX {ver}...", flush=True)
-    res = run([str(py_exe), str(build_py)], cwd=repo, check=False)
-    if res.returncode != 0:
-        print(res.stdout, file=sys.stderr)
-        print(res.stderr, file=sys.stderr)
-        return False
+    for build_py in builders:
+        if not build_py.exists():
+            print(f"ERROR: missing {build_py}", file=sys.stderr)
+            return False
+        print(f"Rebuilding {build_py.parent.name} against MLX {ver}...", flush=True)
+        res = run([str(py_exe), str(build_py)], cwd=repo, check=False)
+        if res.returncode != 0:
+            print(res.stdout, file=sys.stderr)
+            print(res.stderr, file=sys.stderr)
+            return False
+        print(res.stdout.strip(), flush=True)
     if ver:
         (repo / ".mlx-version").write_text(ver + "\n")
-    print(res.stdout.strip(), flush=True)
     return True
 
 
@@ -377,6 +388,17 @@ def restart_and_verify_server(policy: dict, timeout_s: float = 90.0) -> tuple[bo
                     required = ("enabled", "mega_moe", "drafter_turbo")
                     if not isinstance(turbo, dict) or not all(turbo.get(k) is True for k in required):
                         return False, f"/health reports degraded turbo state: {turbo}"
+                elif "qwen4" in expected_id.lower():
+                    turbo = h.get("turbo")
+                    if (
+                        not isinstance(turbo, dict)
+                        or turbo.get("enabled") is not True
+                        or turbo.get("native_ext") is not True
+                        or turbo.get("native_qsa") is not False
+                        or turbo.get("width") != 6
+                        or turbo.get("frspec_v") != 65536
+                    ):
+                        return False, f"/health reports degraded Qwen4 turbo state: {turbo}"
                 if request_counts(fetch_json(policy["metrics_url"])) is None:
                     return False, "Invalid active or queued request count in /metrics"
                 return True, f"healthy: model={expected_id}, turbo={h.get('turbo')}"

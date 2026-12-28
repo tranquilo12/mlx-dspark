@@ -12,6 +12,7 @@ enough to call on every app launch and testable without a GPU.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import platform
 import re
@@ -19,6 +20,86 @@ import subprocess
 import sys
 
 from .load import REGISTRY, runtime_gap
+
+GIB = 1024 ** 3
+HOST_RESERVE_GIB = 8
+QWEN4_SLOT_GIB = 48
+INKLING_SLOT_GIB = 24
+
+
+def slot_gib_for_model(repo_or_entry: str | dict | None) -> int:
+    """Byte-admission slot reservation in GiB (48 Qwen4 / 24 Inkling / parsed registry)."""
+    if isinstance(repo_or_entry, dict):
+        if repo_or_entry.get("slot_gib"):
+            return int(repo_or_entry["slot_gib"])
+        eid = str(repo_or_entry.get("id") or repo_or_entry.get("target") or "").lower()
+        if "qwen4" in eid:
+            return QWEN4_SLOT_GIB
+        if "inkling" in eid:
+            return INKLING_SLOT_GIB
+        need = _parse_ram_gb(str(repo_or_entry.get("ram") or ""))
+        return max(1, int(math.ceil(need))) if need else INKLING_SLOT_GIB
+    text = str(repo_or_entry or "").lower()
+    if "qwen4" in text:
+        return QWEN4_SLOT_GIB
+    if "inkling" in text:
+        return INKLING_SLOT_GIB
+    from .load import _registry_entry
+
+    entry = _registry_entry(str(repo_or_entry)) if repo_or_entry else None
+    if entry is not None:
+        return slot_gib_for_model(entry)
+    return INKLING_SLOT_GIB
+
+
+def evaluate_admission(
+    *,
+    physical_bytes: int,
+    free_bytes: int,
+    pressure: str,
+    swap_growth_bytes: int,
+    active_slot_bytes: int,
+    pending_slot_bytes: int,
+    next_slot_bytes: int,
+    host_reserve_bytes: int = HOST_RESERVE_GIB * GIB,
+    reading_stale: bool = False,
+) -> dict:
+    """Byte-based memory admission policy (single rule shared with MLXMonitor)."""
+    req_free = int(next_slot_bytes) + int(host_reserve_bytes)
+    req_total = (
+        int(active_slot_bytes)
+        + int(pending_slot_bytes)
+        + int(next_slot_bytes)
+        + int(host_reserve_bytes)
+    )
+    reason = None
+    if reading_stale or physical_bytes <= 0:
+        reason = "stale_or_unknown_memory_reading"
+    elif str(pressure or "unknown").lower() != "normal":
+        reason = f"memory_pressure_{str(pressure or 'unknown').lower()}"
+    elif int(swap_growth_bytes) > 0:
+        reason = "swap_growth_detected"
+    elif int(free_bytes) < req_free:
+        reason = f"insufficient_free_memory ({free_bytes / GIB:.1f} GiB < {req_free / GIB:.1f} GiB)"
+    elif req_total > int(physical_bytes):
+        reason = f"exceeds_physical_ram ({req_total / GIB:.1f} GiB > {physical_bytes / GIB:.1f} GiB)"
+    admit = reason is None
+    rem = 0
+    if admit and next_slot_bytes > 0:
+        by_free = max(0, (int(free_bytes) - int(host_reserve_bytes)) // int(next_slot_bytes))
+        by_total = max(
+            0,
+            (int(physical_bytes) - int(host_reserve_bytes) - int(active_slot_bytes) - int(pending_slot_bytes))
+            // int(next_slot_bytes),
+        )
+        rem = min(by_free, by_total)
+    return {
+        "admit": admit,
+        "reason": reason,
+        "remaining_slots": int(rem),
+        "required_free_bytes": req_free,
+        "required_total_bytes": req_total,
+    }
 from .roofline import (
     REFERENCE_BANDWIDTH_GB_S,
     bandwidth_scale,
@@ -371,6 +452,11 @@ def local_weight_bytes(repo: str | None) -> int | None:
     root = _local_dir(repo)
     if root is None:
         return None
+    from .qwen4.compat import resolve_nested_checkpoint
+
+    nested = resolve_nested_checkpoint(root)
+    if str(nested) != str(root):
+        root = str(nested)
     total = 0
     for dirpath, dirs, files in os.walk(root):
         # hub layout: only the snapshot refs/main points at counts; blobs/ holds the bytes
@@ -401,6 +487,9 @@ def model_inventory(ram_gb: float | None = _DETECT) -> list[dict]:  # type: igno
     rows = []
     for entry in REGISTRY:
         need = _parse_ram_gb(entry.get("ram", ""))
+        declared_slot = entry.get("slot_gib")
+        slot_gib = int(declared_slot) if declared_slot else None
+        slot_bytes = slot_gib * GIB if slot_gib else None
         best_mode = entry.get("mode") or ("dspark" if entry.get("dspark") else "dflash")
         drafter = entry.get(best_mode) or entry.get("dspark") or entry.get("dflash")
         # Dense single-stream ceiling for an already-downloaded target, from its safetensors
@@ -409,6 +498,10 @@ def model_inventory(ram_gb: float | None = _DETECT) -> list[dict]:  # type: igno
         # is conservative (total, not active, bytes — the loaded engine's /machine is exact).
         weight_bytes = local_weight_bytes(entry["target"])
         ceiling = ceiling_tps(bw, weight_bytes) if weight_bytes else None
+        if slot_gib is not None and ram_gb is not None:
+            fits = (slot_gib + HOST_RESERVE_GIB) <= ram_gb
+        else:
+            fits = None if (need is None or ram_gb is None) else need <= ram_gb * 0.8
         rows.append({
             "weight_bytes": weight_bytes,
             "ceiling_tps": round(ceiling, 1) if ceiling else None,
@@ -419,12 +512,16 @@ def model_inventory(ram_gb: float | None = _DETECT) -> list[dict]:  # type: igno
             "dspark_drafter": entry.get("dspark"),
             "dflash_drafter": entry.get("dflash"),
             "ram": entry.get("ram"),
-            "speedup": entry.get("speedup"),
+            "slot_gib": slot_gib,
+            "slot_bytes": slot_bytes,
+            "max_input_tokens": entry.get("max_input_tokens"),
+            "max_output_tokens": entry.get("max_output_tokens"),
             # The pair's measured-best hybrid-lookup setting (False where the stamped numbers
             # were taken with lookup off); the engine applies it as the shipped default.
+            "speedup": entry.get("speedup"),
             "lookup_drafts": bool(entry.get("lookup_drafts", True)),
             "ram_gb": need,
-            "fits": (None if (need is None or ram_gb is None) else need <= ram_gb * 0.8),
+            "fits": fits,
             "target_installed": _is_local(entry["target"]),
             "drafter_installed": _is_local(drafter),
             # Ready to run right now, with no download at all.

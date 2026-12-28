@@ -224,7 +224,7 @@ def test_resolve_mode_rows_without_best_mode_keep_dspark_first():
     from mlx_dspark.load import REGISTRY, resolve_mode
 
     stamped = {e["id"] for e in REGISTRY if e.get("mode")}
-    assert stamped == {"qwen3.8-27b", "qwen3.8-27b-8bit", "inkling-2-mini"}
+    assert stamped == {"qwen3.8-27b", "qwen3.8-27b-8bit", "inkling-2-mini", "qwen4-35b-a3b"}
     mode, _t, _d = resolve_mode("mlx-community/Qwen3-4B-8bit", mode="auto")
     assert mode == "dspark"
 

@@ -126,7 +126,8 @@ def test_inkling_stock_switches_everything_off_and_puts_it_back():
 
 
 @metal
-def test_inkling_engine_races_stock_against_its_own_plain_decode():
+def test_inkling_engine_races_stock_against_its_own_plain_decode(monkeypatch):
+    monkeypatch.setenv("MLX_DSPARK_INKLING_TURBO", "0")
     from concurrent.futures import ThreadPoolExecutor
 
     from test_inkling_batch import _target

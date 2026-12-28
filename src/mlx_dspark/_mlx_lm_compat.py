@@ -41,7 +41,23 @@ _WHERE: dict[str, tuple[tuple[str, str], ...]] = {
                  ("mlx_lm.models.qwen3.layers", "MLP")),
 }
 
-__all__ = sorted(_WHERE)
+__all__ = sorted(_WHERE) + ["text_backbone"]
+
+
+def text_backbone(inner):
+    """Return the text stack (embed_tokens/layers/norm) inside an mlx-lm Model or wrapper.
+
+    mlx-lm <= 0.32.2 exposes it directly at ``inner.model``; ml-explore/mlx-lm#2082 wraps
+    ``qwen3_5`` one level deeper at ``inner.model.language_model``.
+    """
+    mm = inner.model
+    if not hasattr(mm, "embed_tokens") and hasattr(mm, "language_model"):
+        lm = mm.language_model
+        if hasattr(lm, "embed_tokens"):
+            return lm
+        if hasattr(lm, "model") and hasattr(lm.model, "embed_tokens"):
+            return lm.model
+    return mm
 
 
 def __getattr__(name: str):

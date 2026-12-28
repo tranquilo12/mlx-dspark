@@ -101,10 +101,16 @@ def ensure_local(repo_or_path: str | None) -> None:
     if not _looks_like_repo(repo_or_path):
         return
     repo = str(repo_or_path)
+    from .load import snapshot_allow_patterns
+
+    allow_patterns = snapshot_allow_patterns(repo)
     with contextlib.suppress(Exception):
         from huggingface_hub import snapshot_download
 
-        snapshot_download(repo, local_files_only=True)   # complete already -> no child
+        if allow_patterns:
+            snapshot_download(repo, local_files_only=True, allow_patterns=allow_patterns)
+        else:
+            snapshot_download(repo, local_files_only=True)   # complete already -> no child
         return
 
     env = dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS="1")
@@ -112,17 +118,23 @@ def ensure_local(repo_or_path: str | None) -> None:
     # (the app's supervisor), which runs no atexit hooks — without this, killing the
     # server would leave the download running headless, which is the original bug report.
     child_src = (
-        "import os, sys, threading, time\n"
+        "import json, os, sys, threading, time\n"
         "def _watch():\n"
         "    while True:\n"
         "        if os.getppid() == 1: os._exit(1)\n"
         "        time.sleep(2)\n"
         "threading.Thread(target=_watch, daemon=True).start()\n"
         "from huggingface_hub import snapshot_download\n"
-        "snapshot_download(sys.argv[1])\n"
+        "pats = json.loads(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None\n"
+        "if pats:\n"
+        "    snapshot_download(sys.argv[1], allow_patterns=pats)\n"
+        "else:\n"
+        "    snapshot_download(sys.argv[1])\n"
     )
+    import json as _json
+
     proc = subprocess.Popen(
-        [sys.executable, "-c", child_src, repo],
+        [sys.executable, "-c", child_src, repo, _json.dumps(allow_patterns) if allow_patterns else ""],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     entry = {"repo": repo, "proc": proc, "total": None, "cancelled": False,
              "cleanup": False, "started": time.time()}

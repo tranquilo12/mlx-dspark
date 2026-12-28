@@ -26,7 +26,10 @@ from mlx_dspark.tree import chain_tree
 
 
 def _stock():
-    from mlx_lm.models import gated_delta as gd
+    try:
+        from mlx_lm.models import gated_delta as gd
+    except ImportError:
+        from mlx_lm.kernels import gated_delta as gd
 
     return getattr(gd, "gated_delta_kernel_unpacked", None) or gd.gated_delta_kernel
 
@@ -41,7 +44,7 @@ def _lin_states(t, cache):
 @pytest.mark.parametrize("n_pending", [1, 3, 7])
 @pytest.mark.parametrize("tree", [chain_tree(0, list(range(1, 8))), BRANCHED])
 def test_pending_segment_matches_the_stock_kernel_bitwise(n_pending, tree):
-    from mlx_lm.models.gated_delta import compute_g
+    from mlx_dspark._mlx_lm_compat import compute_g
 
     mx.random.seed(9)
     w, hk, dk, hv, dv = tree.width, 2, 64, 4, 64

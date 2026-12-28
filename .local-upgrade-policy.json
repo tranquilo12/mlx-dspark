@@ -9,7 +9,9 @@
   "owned_paths": [
     "src/mlx_dspark/inkling_turbo.py",
     "src/mlx_dspark/tree_sampling.py",
+    "src/mlx_dspark/qwen4/",
     "native/turbo_moe/",
+    "native/qwen4_turbo/",
     "apps/MLXMonitor/",
     "scripts/install.sh",
     "scripts/quickstart.sh",
@@ -18,6 +20,7 @@
     "scripts/selective_upstream_sync.py",
     "tests/test_selective_sync.py",
     "tests/test_doctor.py",
+    "tests/test_qwen4_port.py",
     ".github/workflows/",
     ".local-upgrade-policy.json",
     "docs/assets/",
@@ -40,7 +43,10 @@
     "src/mlx_dspark/generate.py",
     "src/mlx_dspark/server.py",
     "src/mlx_dspark/load.py",
-    "src/mlx_dspark/cli.py"
+    "src/mlx_dspark/cli.py",
+    "src/mlx_dspark/download.py",
+    "src/mlx_dspark/prefix_cache.py",
+    "src/mlx_dspark/diagnostics.py"
   ],
   "required_invariants": {
     "src/mlx_dspark/inkling_turbo.py": [
@@ -76,7 +82,26 @@
       "def start_initial_load("
     ],
     "src/mlx_dspark/load.py": [
-      "on_progress=None"
+      "on_progress=None",
+      "def snapshot_allow_patterns(",
+      "qwen4-35b-a3b"
+    ],
+    "src/mlx_dspark/qwen4/compat.py": [
+      "def is_unrestricted_sampling(",
+      "def load_qwen4_target_and_tokenizer(",
+      "class Qwen4DrafterBundle"
+    ],
+    "src/mlx_dspark/qwen4/spec_loop.py": [
+      "def qwen4_generate(",
+      "_qsa_has_native = False"
+    ],
+    "src/mlx_dspark/prefix_cache.py": [
+      "def invalidate_if_mismatch(",
+      "hasattr(c, \"caches\")"
+    ],
+    "src/mlx_dspark/diagnostics.py": [
+      "def evaluate_admission(",
+      "QWEN4_SLOT_GIB = 48"
     ],
     "src/mlx_dspark/cli.py": [
       "--sync-load",

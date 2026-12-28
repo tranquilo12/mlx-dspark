@@ -410,7 +410,10 @@ def test_unsupported_targets_are_not_tree_ready():
 
 
 def _stock_simd_kernel():
-    from mlx_lm.models import gated_delta as gd
+    try:
+        from mlx_lm.models import gated_delta as gd
+    except ImportError:
+        from mlx_lm.kernels import gated_delta as gd
 
     return getattr(gd, "gated_delta_kernel_unpacked", None) or gd.gated_delta_kernel
 
@@ -420,7 +423,7 @@ def _stock_simd_kernel():
                                             parent=[-1, 0, 1, 2, 3, 0, 5, 1, 7, 2, 9, 0, 11,
                                                     12, 1, 14])])
 def test_tree_gated_delta_matches_the_stock_kernel_along_every_path(tree):
-    from mlx_lm.models.gated_delta import compute_g
+    from mlx_dspark._mlx_lm_compat import compute_g
 
     mx.random.seed(5)
     w, hk, dk, hv, dv = tree.width, 2, 64, 4, 64
@@ -584,8 +587,10 @@ def test_tree_rounds_branch_on_an_uncertain_drafter():
 
 def test_tiny_model_helpers_are_fp32_so_the_tight_tolerances_hold():
     t = _tiny_hybrid()
-    assert t.parameters()["language_model"]["model"]["embed_tokens"]["weight"].dtype == \
-        mx.float32
+    params = t.parameters()
+    text_params = (params["language_model"]["model"] if "language_model" in params
+                   else params["model"]["language_model"])
+    assert text_params["embed_tokens"]["weight"].dtype == mx.float32
     assert isinstance(t.layers[3].self_attn.rope, nn.Module)
 
 

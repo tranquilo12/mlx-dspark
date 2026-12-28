@@ -257,7 +257,9 @@ def batched_forward(target, ids: mx.array, caches: list, tap: list[int] | None =
     this cache type, and the batched rows all advance by the same ``T`` tokens per step, so
     there is nothing to mask — the differing prompt *lengths* already live in each row's own
     recurrent state, which is length-independent."""
-    mm = target._inner.model
+    from ._mlx_lm_compat import text_backbone
+
+    mm = text_backbone(target._inner)
     if mask is None:
         mask = build_batch_mask(_row_offsets(caches), ids.shape[1])
     h = mm.embed_tokens(ids)

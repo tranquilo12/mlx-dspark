@@ -77,6 +77,9 @@ class Target:
     # class defaults, so a Target built without __init__ (tests' Target.__new__ doubles) is a
     # plain non-Inkling target with no open verify transaction
     _inkling = False
+    _qwen4 = False
+    _qwen4_turbo = None
+    qwen4_turbo: dict | None = None
     target_bits = 0           # Inkling 2's bf16 parts quantized at load (0 = as released)
     # appended to the calibration cache key: a target whose own forward has variants with
     # different verify curves names the live one here (Inkling 2's fused forward: "|ikf")
@@ -108,6 +111,9 @@ class Target:
         # wrapped multimodal-text families (qwen3_5).
         self._inner = (model.language_model
                        if (not self.is_vlm and hasattr(model, "language_model")) else model)
+        from ._mlx_lm_compat import text_backbone as _text_backbone
+
+        self._text_backbone = _text_backbone
         self.family = ("gemma4" if self.is_vlm else
                        getattr(getattr(model, "args", None), "model_type", "qwen3"))
         # muse_glimmer (Meta, mlx-vlm) is a VLM but — unlike gemma4/qwen3_5 — its language
@@ -255,6 +261,54 @@ class Target:
             raise ValueError("target_bits applies to Inkling 2 targets only (their checkpoint "
                              "keeps the attention and output head in bf16); for another model "
                              "load a quantized repo")
+        from .qwen4.compat import is_qwen4_target as _is_qwen4_target
+
+        self._qwen4 = (not self.is_vlm) and _is_qwen4_target(model)
+        if self._qwen4:
+            if kv_bits:
+                raise ValueError(
+                    "--kv-bits is not supported for Qwen4-35B-A3B QSA/indexer CacheList caches"
+                )
+            self.family = "qwen4_moe"
+            self.prefill_chunk = 2048
+            _prog("turbo", 0.69, "Installing Qwen4 Turbo M3-OFF kernels")
+            from .qwen4 import native as _qwen4_native
+            from .qwen4.turbo_model import TurboTargetRunner
+
+            native_info = _qwen4_native.status()
+            self._qwen4_turbo = TurboTargetRunner(model)
+            # Locked M3-OFF policy (opt-1a): never activate Qwen4QSASparseOp.
+            self._qwen4_turbo._qsa_has_native = False
+            native_ok = bool(
+                self._qwen4_turbo._native_mod is not None and native_info.get("available")
+            )
+            if not native_ok:
+                print(
+                    f"[qwen4] _qwen4_turbo native extension unavailable: {native_info.get('error')}. "
+                    "Falling back to Python path (Turbo NOT advertised).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            self.qwen4_turbo = {
+                "enabled": native_ok,
+                "family": "qwen4_moe",
+                "kernel": "qwen4_turbo_m3_off" if native_ok else "qwen4_python_fallback",
+                "precision": "bf16_4bit_moe",
+                "width": 6,
+                "max_draft": 5,
+                "frspec": True,
+                "frspec_v": 65536,
+                "native_ext": native_ok,
+                "native_build": native_info.get("build"),
+                "native_error": native_info.get("error"),
+                "native_qsa": False,
+                "fallback_reason": (
+                    None
+                    if native_ok
+                    else f"native_ext_unavailable: {native_info.get('error')}"
+                ),
+            }
+            self.calibration_tag = "|qwen4_m3off" if native_ok else "|qwen4_py"
         self._txn = None          # the open transaction of the last multi-row Inkling verify
         # nanbeige (Nanbeige4.2): a looped-depth transformer — num_hidden_layers dense
         # blocks applied num_loops times with shared weights, per-loop KV caches, and the
@@ -378,6 +432,9 @@ class Target:
             return self._run_nanbeige(ids, cache, tap)
         return self._run_mlxlm(ids, cache, tap)
 
+    def _text_model(self):
+        return self._text_backbone(self._inner)
+
     # The mlx-lm paths are split body/head so a prefill chunk can skip the vocab
     # projection it would throw away (see :meth:`prefill`); run() is body+full head,
     # byte-identical to the single-function version it replaced.
@@ -385,7 +442,7 @@ class Target:
         """Replicated mlx-lm forward through the final norm -> (hidden, fused|None)."""
         from ._mlx_lm_compat import create_attention_mask
 
-        mm = self._inner.model
+        mm = self._text_model()
         tapset = set(tap) if tap is not None else ()
         h = mm.embed_tokens(ids)
         mask = create_attention_mask(h, cache[0])
@@ -402,7 +459,7 @@ class Target:
         :meth:`verify_tap` at load, exactly like the dense path."""
         from ._mlx_lm_compat import create_attention_mask, create_ssm_mask
 
-        mm = self._inner.model
+        mm = self._text_model()
         tapset = set(tap) if tap is not None else ()
         h = mm.embed_tokens(ids)
         fa_mask = create_attention_mask(h, cache[mm.fa_idx])
@@ -457,7 +514,7 @@ class Target:
         :meth:`verify_tap` at load."""
         from ._mlx_lm_compat import create_attention_mask, create_ssm_mask
 
-        mm = self._inner.model   # Lfm2Model
+        mm = self._text_model()   # Lfm2Model
         tapset = set(tap) if tap is not None else ()
         h = mm.embed_tokens(ids)
         attn_mask = create_attention_mask(h, cache[mm.fa_idx])
@@ -493,7 +550,7 @@ class Target:
         Faithfulness of the forward itself is proven by :meth:`verify_tap` at load."""
         from ._mlx_lm_compat import create_attention_mask
 
-        mm = self._inner.model
+        mm = self._text_model()
         want = {t + 1 for t in tap} if tap is not None else ()
         h = mm.embed_tokens(ids)
         mask = create_attention_mask(h, cache[0])
@@ -522,7 +579,7 @@ class Target:
 
     def _head_mlxlm(self, hn):
         # mlx-lm convention: tied models have no lm_head, they project through the embedding
-        return (self._inner.model.embed_tokens.as_linear(hn) if self._tied
+        return (self._text_model().embed_tokens.as_linear(hn) if self._tied
                 else self._inner.lm_head(hn))
 
     def _run_mlxlm(self, ids, cache, tap):
@@ -605,7 +662,7 @@ class Target:
         ``target.model.embed``), so that is what it gets."""
         if self._inkling:
             return self.model.language_model.model.embed(ids)
-        inner = self.model.language_model.model if self.is_vlm else self._inner.model
+        inner = self.model.language_model.model if self.is_vlm else self._text_model()
         return inner.embed_tokens(ids) * getattr(inner, "embed_scale", 1.0)
 
     # -- prefill forward (skips the vocab projection it would discard) ------------------
@@ -1260,7 +1317,7 @@ class Target:
     def _tree_rope(self, depth: mx.array):
         """Swap every attention layer's rope for a per-row-position wrapper (restored on exit)."""
         patched = []
-        for layer in self._inner.model.layers:
+        for layer in self._text_model().layers:
             attn = getattr(layer, "self_attn", None)
             if attn is None or "rope" not in attn:
                 continue
@@ -1396,7 +1453,7 @@ class Target:
     def _body_tree(self, ids, cache, tap, mask):
         """The replicated text forward with the tree mask on attention layers (linear layers
         take none — their tree structure lives in the _tree_linear hooks)."""
-        mm = self._inner.model
+        mm = self._text_model()
         tapset = set(tap) if tap is not None else ()
         h = mm.embed_tokens(ids)
         captured = []
@@ -1532,7 +1589,7 @@ class Target:
         t_logits, _ = self.verify_tree(tree, cache, tap)
         mx.eval(t_logits)
         calls = self._tree_calls
-        n_attn = sum(1 for ly in self._inner.model.layers
+        n_attn = sum(1 for ly in self._text_model().layers
                      if getattr(ly, "self_attn", None) is not None)
         ok = len(calls["rope"]) == n_attn > 0 and all(c == 2 for c in calls["rope"])
         if self._recurrence == "gated_delta":
