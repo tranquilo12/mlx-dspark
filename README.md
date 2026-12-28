@@ -1,160 +1,74 @@
-<div align="center">
+# MLXMonitor and mlx-dspark
 
-# mlx-dspark · Turbo v3 + MLXMonitor Edition
-
-**113+ tok/s speculative decoding on Apple Silicon — native C++/Metal MegaMoE v3, lossless GPU sampled trees, a Liquid Glass macOS menu bar HUD, and selective daily upstream sync.**
-
-<p>
-  <a href="#verified-benchmarks"><img src="https://img.shields.io/badge/M3_Max_Decode-113.05_tok%2Fs-0969da?style=flat-square&labelColor=1f2328" alt="113.05 tok/s on M3 Max"></a>
-  <a href="#quick-start"><img src="https://img.shields.io/badge/Apple_Silicon-M1_%E2%80%93_M4-3d444d?style=flat-square&labelColor=1f2328" alt="Apple Silicon M1-M4"></a>
-  <a href="#mlxmonitor-ui"><img src="https://img.shields.io/badge/MLXMonitor-macOS_26%2B_SwiftUI-3d444d?style=flat-square&labelColor=1f2328" alt="MLXMonitor macOS 26+ SwiftUI"></a>
-  <a href="#running-models-and-clients"><img src="https://img.shields.io/badge/APIs-OpenAI_%2B_Anthropic-3d444d?style=flat-square&labelColor=1f2328" alt="OpenAI and Anthropic APIs"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3d444d?style=flat-square&labelColor=1f2328" alt="MIT License"></a>
-</p>
+Run a language model on Apple silicon. Use MLXMonitor in the Mac menu bar to switch models, check memory use and control the local server.
+The pool router sends requests to a ready worker for the requested model.
 
 <p>
-  <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
-  <a href="#mlxmonitor-ui">MLXMonitor UI</a> &nbsp;·&nbsp;
-  <a href="#running-models-and-clients">Run a Model</a> &nbsp;·&nbsp;
-  <a href="#verified-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
-  <a href="#whats-in-this-fork">Turbo v3 Stack</a> &nbsp;·&nbsp;
-  <a href="#selective-upstream-sync">Auto-Sync</a> &nbsp;·&nbsp;
-  <a href="#troubleshooting">Troubleshooting</a>
-</p>
-
-<br>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/throughput-ladder-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/throughput-ladder-light.png">
-  <img alt="Inkling-2-Mini Throughput Ladder on Apple M3 Max: 29.82 tok/s GGUF and 30.20 tok/s Stock MLX up to 113.05 tok/s Greedy and 105.60 tok/s Sampled with Turbo v3" src="docs/assets/throughput-ladder-light.png" width="920">
-</picture>
-
-</div>
-
----
-
-## What's in This Fork
-
-A performance-focused fork of [`ARahim3/mlx-dspark`](https://github.com/ARahim3/mlx-dspark) for Apple Silicon that bundles four production components — all backed by reproducible benchmarks, 4-tier quality gates, a 3-part SHA-256-locked monograph, and a 3D Metal kernel explorer in [`tranquilo12/TPSExperiments`](https://github.com/tranquilo12/TPSExperiments).
-
-| Component | Key Capabilities | Source |
-| :--- | :--- | :--- |
-| **Turbo v3 Kernels & Native `MegaMoESConvOp`** | Single-primitive C++/Metal `MegaMoESConvOp v3` sharing one L2-resident scratch buffer across all 48 Inkling-2-Mini layer visits (`max_abs = 0.0` bit-exact), `qvgo8` mixed precision (`K` protected in BF16), shared 8-bit `lm_head` (`−521 MB` RAM), GPU cumulative D-Cut, and `49,152`-row empirical FR-Spec shortlist (`+1.74%` paired gain) | [`src/mlx_dspark/inkling_turbo.py`](src/mlx_dspark/inkling_turbo.py) · [`native/turbo_moe/`](native/turbo_moe/) |
-| **Lossless One-Sync GPU Sampled Tree (`T > 0`)** | Adaptive without-replacement Sequoia tree compiled via `@mx.compile`, overlapped with verify graph build via `mx.async_eval`, verified with sparse `[W, K]` residual tracking (`χ² = 32.36` on `df = 31`, stock-NLL `z = 0.05`) | [`src/mlx_dspark/tree_sampling.py`](src/mlx_dspark/tree_sampling.py) |
-| **MLXMonitor macOS Menu Bar HUD** | Native SwiftUI + AppKit Liquid Glass two-tile popover and pure typographic menu bar readout (`● MLX 21G`, `● 113 t/s`, `● 2× 214 t/s`), live TPS trace, draft acceptance pips, GPU power/utilization chart, one-click Verify, inline Model Switcher, `+ Parallel` spawning, and snippet copy | [`apps/MLXMonitor/`](apps/MLXMonitor/) |
-| **Zero-Prereq Quickstart & Doctor** | One-liner MacBook bootstrap (`quickstart.sh`), unified installer (`install.sh`), prefix-sticky `:18128` Pool Router, 15-second live inference validator (`mlx-dspark-doctor`), portable [`AGENTS.md`](AGENTS.md), and daily selective upstream sync | [`scripts/quickstart.sh`](scripts/quickstart.sh) · [`scripts/doctor.py`](scripts/doctor.py) · [`apps/MLXMonitor/router/`](apps/MLXMonitor/router/) |
-
----
-
-## Quick Start
-
-Go from a fresh Apple Silicon MacBook to a running `113 tok/s` local OpenAI/Anthropic server and macOS menu bar HUD in under three minutes.
-
-### Prerequisites
-
-| Requirement | Minimum | Recommended | Notes |
-| :--- | :--- | :--- | :--- |
-| **Hardware** | Apple Silicon (M1 / M2 / M3 / M4) | M3 Max / M4 Max (30–40 GPU cores) | Metal unified memory architecture |
-| **Unified Memory** | `32 GB` (1 Inkling-2-Mini replica, `~21 GB` active) | `64–128 GB` (`2+` parallel replicas) | Spawning `+ Parallel` requires `≥ 26 GB` free RAM |
-| **macOS** | macOS 15+ (server + router) | **macOS 26+** (includes `MLXMonitor.app`) | Older macOS skips the Swift 6.2 Liquid Glass HUD cleanly |
-| **CLI Tools** | `git`, [`uv`](https://docs.astral.sh/uv/), Xcode Command Line Tools | + `cmake` (`brew install uv cmake`) | `cmake` builds native C++/Metal `_inkling_turbo_moe`; Python fused fallback runs if absent |
-
-### One-Command MacBook Kickstart (Recommended)
-
-Works on a fresh Apple Silicon MacBook — checks RAM & Xcode CLT, installs `uv` and `cmake` if missing, offers a RAM-aware model picker, installs the server (`:18129`), Pool Router (`:18128`), `MLXMonitor.app`, and `mlx-dspark-doctor`, streams live download/warmup progress, and runs a 15-second live streaming verification check:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/tranquilo12/mlx-dspark/main/scripts/quickstart.sh | bash
-```
-
-> **Using an AI coding agent (Claude Code, T3 Code, Cursor, Codex)?** Clone this repo and ask your agent to set it up — [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md) contain the complete portable installation, model-switching, and verification playbook.
-
-<details>
-<summary><strong>Manual / non-interactive install &amp; all <code>install.sh</code> flags</strong></summary>
-
-```bash
-git clone https://github.com/tranquilo12/mlx-dspark.git ~/.local/share/inkling-mlx/src/mlx-dspark
-cd ~/.local/share/inkling-mlx/src/mlx-dspark
-./scripts/install.sh --verify
-```
-
-| Flag | Default | Purpose |
-| :--- | :--- | :--- |
-| `--model <REPO>` | `thinkingmachines/Inkling-2-Mini` | Hugging Face repo or local MLX checkpoint (e.g. `OpenUncensored/Inkling-2-Mini-Uncensored`) |
-| `--precision <MODE>` | `qvgo8` | `qvgo8` (Turbo v3 default), `head8` (only `lm_head` 8-bit), or `bf16` (strict released weights) |
-| `--verify` / `--wait` | off | Stream download/warmup progress until ready and run `mlx-dspark-doctor` live smoke gate |
-| `--port <PORT>` | `18129` | Primary server port |
-| `--host <HOST>` | `127.0.0.1` | Bind address |
-| `--context-window <N>` | `65536` | Maximum context window tokens |
-| `--reasoning-effort <LVL>` | `high` | Reasoning effort (`low`, `medium`, `high`) |
-| `--offline` | off | Sets `HF_HUB_OFFLINE=1` & `TRANSFORMERS_OFFLINE=1` when weights are already cached |
-| `--no-router` | off | Skip installing the `:18128` Pool Router LaunchAgent |
-| `--no-ui` | off | Installs the server only without building `MLXMonitor.app` |
-| `--no-auto-upgrade` | off | Skips installing the daily `04:15` selective upstream upgrade LaunchAgent |
-
-</details>
-
-### Verify Anytime with `mlx-dspark-doctor`
-
-`install.sh` installs the `mlx-dspark-doctor` CLI (`~/.local/bin/mlx-dspark-doctor`), which verifies hardware/MLX ABI, `:18129/health` Turbo v3 invariants (`qvgo8`, `mega_moe_v3`, `49k` FR-Spec), `:18128` Pool Router discovery, `MLXMonitor.app`, and streams a live prompt reporting real `tok/s` and TTFT:
-
-```bash
-mlx-dspark-doctor               # Fast 15-second end-to-end live gate
-mlx-dspark-doctor --wait 600    # Wait for in-flight download/warmup, then verify
-mlx-dspark-doctor --json        # Machine-readable status report
-```
-
-### Local Architecture
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-spine-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-spine-light.png">
-    <img alt="Local Apple Silicon Runtime Architecture: Clients connect to Pool Router on :18128, routing to Primary mlx-dspark worker on :18129 and on-demand Parallel replicas on :18130+, monitored by MLXMonitor.app and maintained by Selective Upgrader" src="docs/assets/architecture-spine-light.png" width="920">
-  </picture>
-</p>
-
----
-
-## MLXMonitor UI
-
-`MLXMonitor.app` (`~/.local/share/inkling-mlx/MLXMonitor.app`, LaunchAgent `local.inkling-mlx.monitor`) renders a zero-SwiftUI AppKit status bar readout at idle and opens a frosted Liquid Glass two-tile popover when clicked or pinned floating on screen.
-
-<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mlxmonitor-showcase-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/mlxmonitor-showcase-light.png">
-    <img alt="MLXMonitor macOS Menu Bar UI showing Live Turbo v3 Detailed HUD on the left (113.1 t/s, draft pips 4.1/6, 2x2 engine spec grid, M3 Max GPU trace, Unified Memory bar) and 2x Parallel Pool with One-Click Query Snippets on the right" src="docs/assets/mlxmonitor-showcase-light.png" width="920">
+    <img src="docs/assets/mlxmonitor-showcase-light.png" width="360" alt="MLXMonitor shows a Qwen4 worker, GPU load, memory, cache and one ready router slot.">
   </picture>
+  <img src="docs/assets/mlxmonitor-live.gif" width="360" alt="The Qwen4 decode rate, draft acceptance and GPU trace change during a local request.">
 </p>
 
-<br>
+The native panel captures show live Qwen4 telemetry on an M3 Max. For repeatable measurements, see [Verified benchmarks](#verified-benchmarks).
 
-<p align="center">
-  <img src="docs/assets/mlxmonitor-live.gif" alt="Animated walkthrough of MLXMonitor.app: idle ready state, prompt prefill progress, live Turbo v3 speculative decoding at 113 t/s with animated draft pips and GPU trace, and one-click curl and Claude Code snippet drawer" width="440">
-</p>
-<p align="center"><sub><i>Live inference lifecycle in <code>MLXMonitor.app</code>: idle ready → prompt prefill → live Turbo v3 streaming with draft acceptance pips → one-click <code>curl</code> / <code>Claude</code> snippet drawer.</i></sub></p>
+## Quick start
 
-### Menu Bar States & Controls
+Use an Apple silicon Mac with the Xcode command-line tools.
+The Liquid Glass app requires macOS 26 or later, Swift 6.2 or later and write access to `/Applications`.
+Install CMake for both native extensions. The setup script can install CMake through Homebrew.
 
-| Surface | What You See / Do |
-| :--- | :--- |
-| **Menu Bar Readout** | `● MLX 21G` (ready idle) · `● 113 t/s` (live decode) · `● pf 78%` (prefilling) · `● 2× 214 t/s` (parallel pool) · `● MLX 64%` (downloading / loading) · `○ MLX` (stopped) |
-| **Live Telemetry & Pips** | Real-time scrubbable `t/s` curve, per-round speculative `DRAFT` acceptance pips (`4.1 / 6`), and Apple Silicon GPU utilization (`%`) or power (`W`) trace |
-| **One-Click Live Verify** | Click the shield icon (`checkmark.shield`) on any ready instance to run a real streaming prompt and show live verified `tok/s`, TTFT, and Turbo v3 status in the HUD banner |
-| **Inline Model Switcher** | Click the switch icon (`arrow.left.arrow.right`) to hot-swap between curated/cached MLX checkpoints (with RAM-fit indicators) or load any custom `org/repo` directly via `/admin/load` — with live download progress and cancel support |
-| **One-Click Query Snippets** | Click the copy icon on any instance to reveal and copy ready-to-run **`curl`**, **`Python`**, **`URL`**, or **`Claude`** (`ANTHROPIC_BASE_URL`) snippets |
-| **`+ Parallel` Spawning** | Launches an independent replica on `:18130+` (gated on `≥ 26 GB` free RAM & normal memory pressure); auto-joins `:18128` and arms multi-replica fan guard |
-| **Instance & HUD Controls** | `Compact / Detailed` density toggle (reveals 2×2 drafter/context/kernel/cache grid), `Pin` floating HUD window, `Eject` (unload weights, free RAM), `Restart`, open server log, and `Quit` |
-
-Rebuild or restart `MLXMonitor.app` independently without interrupting the inference server:
+Run this command in Terminal to download the repository and select a model.
 
 ```bash
-./apps/MLXMonitor/build_app.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/tranquilo12/mlx-dspark/main/scripts/quickstart.sh)
 ```
 
----
+From an existing checkout, run `./scripts/quickstart.sh` instead.
+The script installs `uv` if necessary and selects a default model for the available memory.
+The first start downloads the model and drafter. Keep the checkout in place because the Python installation uses it.
+
+The installer builds the Metal extensions and installs the worker, router and menu bar LaunchAgents.
+It also schedules [daily updates](#selective-upstream-sync). Use `--no-auto-upgrade` to omit that step.
+The final check sends a short local request through the router.
+
+### Select the default model
+
+Choose one command from the repository root. The installer uses this model at each worker restart.
+
+```bash
+# Inkling-2-Mini with Turbo v3. Use a Mac with at least 32 GB.
+./scripts/install.sh --model thinkingmachines/Inkling-2-Mini --verify
+
+# Qwen4 with native C++ and Metal kernels. The quick start offers this option from 64 GB.
+./scripts/install.sh --model orcarouter/Qwen4-35B-A3B-abliterated-MLX --verify
+```
+
+Inkling uses MegaMoE v3, the `qvgo8` precision preset and DFlash 2.
+Qwen4 uses a mixed 4/8-bit target, the RadixArk DFlash 2 drafter and a 32K context in a 48 GiB slot.
+The Qwen4 port uses the M3-OFF configuration without the sparse QSA kernel.
+
+## MLXMonitor
+
+Open **MLXMonitor** from Applications or Spotlight. You can also use Terminal.
+
+```bash
+open /Applications/MLXMonitor.app
+```
+
+The app has a menu bar readout and no Dock icon. A manual launch opens the panel and starts the installed services if necessary.
+The login agent starts the app with the panel closed.
+
+- Select **Detailed** to check the active model, tokens per second, draft acceptance, KV cache and memory use.
+- Use **Start**, **Stop** or **Restart** on the **Server** or **Router** row. The router row shows the ready worker count.
+- Select the shield to test a worker. Use the switch arrows to change its model for this session.
+- Select **+ Parallel** to add a replica if memory permits. The router discovers workers on ports 18129 through 18160.
+- Open **Settings** for **Launch at Login**, logs, **Router Status** and **Run Doctor**. The login switch controls the menu bar app only.
+
+To update only the app, run `./apps/MLXMonitor/build_app.sh`.
+The script uses a local Apple Development identity when available. Set `MLX_MONITOR_SIGN_IDENTITY` to select one.
+Without an identity, the script uses an ad hoc signature for local use.
 
 ## Running Models and Clients
 
@@ -166,6 +80,7 @@ Point clients at the **Pool Router (`http://127.0.0.1:18128`)** so requests auto
 | :--- | :--- | ---: | :---: | :--- |
 | **Inkling-2-Mini (Base)** | `thinkingmachines/Inkling-2-Mini` | `~21 GB` | Yes | Default installed by `install.sh`; auto-pairs with `incoai/Inkling-2-Mini-DFlash2` |
 | **Inkling-2-Mini (Abliterated)** | `OpenUncensored/Inkling-2-Mini-Uncensored` | `~21 GB` | Yes | Identical native `modelopt` layout (`1,244` tensors); runs full Turbo v3 + `DFlash 2` |
+| **Qwen4-35B-A3B** | `orcarouter/Qwen4-35B-A3B-abliterated-MLX` | 48 GiB slot | Qwen4 Turbo + DFlash 2 | `RadixArk/Qwen4-35B-A3B-Dflash2` |
 | **Other MLX Registry Models** | e.g. `mlx-community/Qwen3.8-27B-4bit`, `mlx-community/Qwen3-14B-8bit`, `mlx-community/gemma-4-12B-it-8bit`, `LiquidAI/LFM2.5-8B-A1B-MLX-bf16` | Varies | Auto-paired drafter | Auto-resolves DFlash 2 / DSpark drafters from [`src/mlx_dspark/load.py`](src/mlx_dspark/load.py) (`safetensors`/MLX only — not GGUF) |
 
 ### Switching Models Cleanly
@@ -240,6 +155,15 @@ Toggle precision or features without reinstalling (set inside `~/Library/LaunchA
 
 ## Verified Benchmarks
 
+### Qwen4-35B-A3B
+
+On 26 December 2026, the [model registry](docs/data/models.json) recorded five paired blocks per workload on an M3 Max with 128 GB.
+Across five workloads, the pooled decode rate rose from **42.09 to 100.72 tokens/s**.
+Experiment 20 reported a paired speedup of **2.32×** with an interval of **2.12–2.56×**.
+These rates measure token generation. They exclude the time to load the model.
+
+### Inkling-2-Mini
+
 Measured on **Apple M3 Max** (16-core CPU, 40-core GPU, 128 GB unified memory, AC power, quiet host) with `thinkingmachines/Inkling-2-Mini` + `incoai/Inkling-2-Mini-DFlash2` (`256`-token 4-prompt mean). Full raw runs, 3-part SHA-256-locked papers, and an interactive 3D Metal kernel explorer live in [`tranquilo12/TPSExperiments`](https://github.com/tranquilo12/TPSExperiments).
 
 | Configuration | `T = 0` Mean | `T = 0` Chat | `T = 1` Mean | Round Time (`T = 0`) | 4-Tier Quality Gate (vs Stock `bf16`) |
@@ -274,7 +198,7 @@ mlx-dspark-upgrade --rebuild-native            # Rebuild _inkling_turbo_moe afte
 | Role | Path / Endpoint |
 | :--- | :--- |
 | Isolated Python venv (editable install) | `~/.local/share/inkling-mlx/venv` |
-| Native Menu Bar App | `~/.local/share/inkling-mlx/MLXMonitor.app` (`local.inkling-mlx.monitor`) |
+| Native Menu Bar App | `/Applications/MLXMonitor.app` (`local.inkling-mlx.monitor`) |
 | LaunchAgents | `~/Library/LaunchAgents/local.inkling-mlx{,.router,.monitor,.upgrade}.plist` |
 | Pool Router (OpenAI + Anthropic APIs) | `http://127.0.0.1:18128` (`/health`, `/v1/models`, `/v1/chat/completions`, `/v1/messages`) |
 | Primary & Parallel Workers | `http://127.0.0.1:18129` (primary) · `http://127.0.0.1:18130+` (parallel) |
@@ -283,6 +207,20 @@ mlx-dspark-upgrade --rebuild-native            # Rebuild _inkling_turbo_moe afte
 ---
 
 ## Troubleshooting
+
+Check the worker, router, app and a streaming request.
+
+```bash
+~/.local/bin/mlx-dspark-doctor --wait 600
+curl -fsS http://127.0.0.1:18129/health
+curl -fsS http://127.0.0.1:18128/health
+curl -fsS http://127.0.0.1:18128/v1/models
+```
+
+Wait for the worker to report `ok` and the router to report at least one ready backend.
+If a model fails to load, check `~/.local/share/inkling-mlx/server.log`.
+For Qwen4, check that the target and drafter downloads both contain their configuration files.
+Run the installer online again if either download lacks files.
 
 <details>
 <summary><strong><code>MLXMonitor.app</code> was skipped during install</strong></summary>
@@ -323,19 +261,9 @@ The selective upgrader expects a clean Git working tree before evaluating upstre
 
 ## Uninstall
 
-```bash
-# Stop and remove LaunchAgents (server, monitor, upgrader) while preserving venv and logs
-./scripts/uninstall.sh
-
-# Stop and remove the pool router LaunchAgent as well
-launchctl bootout "gui/$(id -u)/local.inkling-mlx.router" 2>/dev/null || true
-rm -f "$HOME/Library/LaunchAgents/local.inkling-mlx.router.plist"
-
-# Full cleanup (also removes ~/.local/share/inkling-mlx including venv, logs, and MLXMonitor.app)
-./scripts/uninstall.sh --purge
-```
-
----
+Run `./scripts/uninstall.sh` to remove the worker, router, monitor and update agents.
+This command keeps the app, Python environment and logs.
+Use `./scripts/uninstall.sh --purge` to remove these files too. The model caches remain separate.
 
 ## Research, Papers & Credits
 
